@@ -41,6 +41,7 @@ pub enum TransferEvent {
     FileUploaded { rel_path: String, size_bytes: usize },
     FetchSuccess { rel_path: String, size_bytes: usize },
     FetchError { url: String, error: String },
+    UpdateCheckResult(crate::update::UpdateStatus),
 }
 
 #[derive(Clone)]

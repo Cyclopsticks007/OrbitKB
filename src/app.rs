@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use crate::base::{BaseSpec, BaseViewKind, EvaluatedBaseView, evaluate_base_view, parse_base_yaml};
 use crate::config::{AppConfig, VaultChoice, discover_obsidian_vaults, expand_tilde};
 use crate::editor::{EditorMode, TextEditor};
+use crate::launcher::install_self;
 use crate::markdown::tables::format_markdown_tables;
 use crate::markdown::{ParsedDocument, parse_markdown_document, toggle_task_on_line};
 use crate::mindmap::canvas::CanvasDoc;
@@ -23,6 +24,7 @@ use crate::transfer::{
     ShareEntry, TransferEvent, TransferRegistry, copy_to_osc52_clipboard, spawn_transfer_server,
     spawn_url_fetch,
 };
+use crate::update::{UpdateStatus, check_latest_release};
 use crate::vault::preview::{FilePreview, load_non_md_preview};
 use crate::vault::{FileKind, VaultIndex};
 use crate::yaml::{YamlValue, extract_frontmatter, replace_frontmatter};
@@ -169,11 +171,15 @@ pub enum ClickTarget {
     TransferFileRow(usize),
     ToggleRemoteServer,
     SettingRow(usize),
+    TriggerUpdateAction,
+    TriggerInstallLauncher,
 }
 
 pub struct App {
     pub should_quit: bool,
     pub pending_external_editor: Option<(PathBuf, usize)>,
+    pub pending_self_update: bool,
+    pub update_status: UpdateStatus,
     pub config: AppConfig,
     pub theme: Theme,
     pub vault: VaultIndex,
@@ -259,6 +265,8 @@ impl App {
         let mut app = Self {
             should_quit: false,
             pending_external_editor: None,
+            pending_self_update: false,
+            update_status: UpdateStatus::Idle,
             config,
             theme,
             vault,
@@ -400,6 +408,44 @@ impl App {
                 TransferEvent::FetchError { url, error } => {
                     self.status_msg = format!("Fetch failed for {}: {}", url, error);
                 }
+                TransferEvent::UpdateCheckResult(status) => {
+                    self.status_msg = format!("Updater: {}", status.summary());
+                    self.update_status = status;
+                }
+            }
+        }
+    }
+
+    pub fn trigger_update_action(&mut self) {
+        if matches!(self.update_status, UpdateStatus::Available { .. }) {
+            self.pending_self_update = true;
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.status_msg = "Checking GitHub Releases for Orbit KB updates...".to_string();
+        let repo = self.config.effective_update_repo();
+        let tx = self.transfer_reg.event_tx.clone();
+        tokio::spawn(async move {
+            let res = check_latest_release(&repo).await;
+            let _ = tx.send(TransferEvent::UpdateCheckResult(res));
+        });
+    }
+
+    pub fn trigger_install_launcher(&mut self) {
+        match install_self(false) {
+            Ok(report) => {
+                let app_note = report
+                    .app_launcher_path
+                    .map(|p| format!(" + {}", p.display()))
+                    .unwrap_or_default();
+                self.status_msg = format!(
+                    "✓ Installed `orbit` & `orbit-kb` to {}{}",
+                    report.binary_path.display(),
+                    app_note
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!("Launcher install failed: {}", e);
             }
         }
     }
@@ -1168,6 +1214,12 @@ impl App {
             ClickTarget::SettingRow(idx) => {
                 self.settings_cursor = idx;
                 self.adjust_setting(true);
+            }
+            ClickTarget::TriggerUpdateAction => {
+                self.trigger_update_action();
+            }
+            ClickTarget::TriggerInstallLauncher => {
+                self.trigger_install_launcher();
             }
         }
     }
@@ -2518,6 +2570,12 @@ impl App {
                     Err(e) => self.status_msg = format!("Config save error: {}", e),
                 }
             }
+            KeyCode::Char('U') => {
+                self.trigger_update_action();
+            }
+            KeyCode::Char('I') => {
+                self.trigger_install_launcher();
+            }
             _ => {}
         }
     }
@@ -3432,6 +3490,16 @@ views:
                 } else {
                     self.tab = ActiveTab::Transfers;
                 }
+            }
+            "update" | "up" => {
+                self.pending_self_update = true;
+            }
+            "update-check" | "check" => {
+                self.update_status = UpdateStatus::Idle;
+                self.trigger_update_action();
+            }
+            "install" | "install-launcher" => {
+                self.trigger_install_launcher();
             }
             "tunnel" | "tunnel-url" => {
                 self.complete_input_action(InputAction::SetPublicUrl, arg);

@@ -69,32 +69,41 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 
 ---
 
-## 🚀 Clean Install
+## 🚀 Clean Install & Built-in Launcher
 
 ### Option 1: One-Line Installer (macOS & Linux)
-Downloads the prebuilt binary for your platform (Apple Silicon, Intel Mac, Linux `x86_64`, or Linux `arm64`), verifies its SHA-256 checksum, and installs to `~/.local/bin/orbit-kb` (with an automatic Cargo fallback if no release matches):
+Downloads the prebuilt binary for your platform (Apple Silicon, Intel Mac, Linux `x86_64`, or Linux `arm64`), verifies its SHA-256 checksum, installs both `orbit-kb` and the short **`orbit`** command into `~/.local/bin`, configures your shell `PATH`, and creates **`~/Applications/Orbit KB.app`** on macOS (Spotlight / Dock ready) or a `.desktop` launcher on Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Cyclopsticks007/OrbitKB/main/install.sh | sh
 ```
 
-*(Need a different install path? Run `ORBIT_INSTALL_DIR=/usr/local/bin sh install.sh`. Testing while the repo is private? Export `GITHUB_TOKEN` and run `sh install.sh`.)*
+*(Testing while the repo is private? Export `GITHUB_TOKEN` and run `sh install.sh`.)*
 
-### Option 2: Install from Source with Cargo
+### Option 2: Direct Binary Download (No Rust Required)
+Download the `.tar.gz` for your platform from [GitHub Releases](https://github.com/Cyclopsticks007/OrbitKB/releases/latest), extract `orbit-kb`, and run its built-in self-installer once:
+
+```bash
+./orbit-kb install
+```
+
+That single command automatically installs `orbit` & `orbit-kb` into `~/.local/bin`, updates `~/.zshrc`/`~/.bashrc`, and creates **Orbit KB.app** in `~/Applications` so you can launch it directly from Spotlight (`Cmd+Space` → `Orbit KB`)!
+
+### Option 3: Install from Source with Cargo
 Requires [Rust](https://rustup.rs/) (edition 2024 / Rust 1.85+):
 
 ```bash
 git clone https://github.com/Cyclopsticks007/OrbitKB.git
 cd OrbitKB
 cargo install --path .
+orbit-kb install
 ```
 
 ### Uninstall
 ```bash
-rm -f ~/.local/bin/orbit-kb
-# Optional: remove global preferences (never touches your vault notes)
-rm -rf ~/.config/orbit-kb
+orbit uninstall
 ```
+*(Removes the binary, `orbit` alias, and OS app launcher cleanly — never touches your vaults or notes.)*
 
 ---
 
@@ -133,17 +142,33 @@ Inside the app, press **`V`** or run **`:vault`** anytime to switch vaults live.
 
 ## 🔄 Updating Orbit KB
 
-Orbit KB includes a built-in self-updater backed by GitHub Releases and SHA-256 checksum verification:
+Orbit KB includes both a CLI updater and an **in-app updater** backed by GitHub Releases and SHA-256 verification:
 
-```bash
-# Check if a newer release is available
-orbit-kb update --check
+- **From your terminal**:
+  ```bash
+  orbit check       # Check if a newer release is available
+  orbit update      # Download, verify SHA-256, and update in place (alias: `orbit up`)
+  ```
+- **From inside Orbit KB**:
+  - Open **`5 Settings`** and press **`U`** (or click **`[U] Check for Updates`**) to check live and install right inside the app, OR
+  - Type **`:update`** in the command palette anytime!
 
-# Download, verify SHA-256, and update the binary atomically in place
-orbit-kb update
-```
+---
 
-You can also update by re-running `install.sh` or `cargo install --path . --force`.
+## ⚡ Quick CLI Commands (`orbit` or `orbit-kb`)
+
+| Command | What it does |
+| :--- | :--- |
+| `orbit` | Launch Orbit KB (opens Vault Picker on first run, otherwise opens your default vault) |
+| `orbit <PATH>` | Open a specific Obsidian / Markdown vault folder |
+| `orbit vault` | Open interactive Vault Picker (switch or point to another Obsidian vault) |
+| `orbit daily` | Jump straight into today's Daily Note |
+| `orbit update` / `orbit up` | Download, verify SHA-256, and install the latest GitHub release |
+| `orbit check` | Quick check if a newer version is available on GitHub |
+| `orbit install` | Install `orbit` into `PATH` & create macOS `Orbit KB.app` / Linux `.desktop` launcher |
+| `orbit uninstall` | Remove binary & launcher cleanly (never touches your vaults) |
+| `orbit doctor` | Run a 1-second check of binary, `PATH`, app launcher, vault, and update source |
+| `orbit remote` | Launch with the optional SSH & HTTP Remote Transfer hub enabled |
 
 ---
 

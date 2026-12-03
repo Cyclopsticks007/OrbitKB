@@ -117,11 +117,23 @@ if [ -n "$DOWNLOAD_URL" ]; then
   [ -n "$BIN_SRC" ] || err "Archive did not contain ${BIN_NAME}"
   chmod +x "$BIN_SRC"
   mv "$BIN_SRC" "${INSTALL_DIR}/${BIN_NAME}"
+  # Clear macOS quarantine attribute if present so the binary launches cleanly
+  if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -d com.apple.quarantine "${INSTALL_DIR}/${BIN_NAME}" 2>/dev/null || true
+  fi
   ok "Installed ${BIN_NAME} to ${INSTALL_DIR}/${BIN_NAME}"
+
+  # Run Orbit KB's built-in launcher installer to create `orbit` alias, wire PATH, and create Orbit KB.app!
+  ORBIT_INSTALL_DIR="$INSTALL_DIR" "${INSTALL_DIR}/${BIN_NAME}" install --skip-binary-copy || true
 elif command -v cargo >/dev/null 2>&1; then
   warn "No prebuilt release found yet for ${REPO} — building cleanly with Cargo..."
   cargo install --git "https://github.com/${REPO}" --force
   ok "Installed ${BIN_NAME} via Cargo"
+  if command -v orbit-kb >/dev/null 2>&1; then
+    ORBIT_INSTALL_DIR="$INSTALL_DIR" orbit-kb install || true
+  elif [ -x "$HOME/.cargo/bin/orbit-kb" ]; then
+    ORBIT_INSTALL_DIR="$INSTALL_DIR" "$HOME/.cargo/bin/orbit-kb" install || true
+  fi
 else
   err "No prebuilt release found at https://github.com/${REPO}/releases and Cargo is not installed."
 fi

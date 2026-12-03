@@ -5,7 +5,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{App, ClickTarget};
+use crate::launcher::check_install_status;
 use crate::theme::Theme;
+use crate::update::UpdateStatus;
 
 pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
     let cols = Layout::default()
@@ -71,7 +73,7 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
 
     let left_rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(13), Constraint::Length(7)])
+        .constraints([Constraint::Min(12), Constraint::Length(9)])
         .split(cols[0]);
 
     let settings_block = Block::default()
@@ -103,54 +105,109 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
         }
     }
 
-    // Bottom-left: Version, Updates & Optional SSH pointer
-    let remote_state = if app.config.server.enabled {
-        "Enabled (press 6 to manage)"
+    // Bottom-left: Built-in Launcher, Self-Updater & Status
+    let status = check_install_status();
+    let launcher_badge = if status.app_launcher_installed && status.short_alias_installed {
+        "✓ `orbit` + App Launcher ready"
+    } else if status.short_alias_installed {
+        "✓ `orbit` ready · [I] for App Launcher"
     } else {
-        "Off — Local-only mode (optional, press 6 to set up)"
+        "Not installed — press [I] to set up"
     };
+
+    let update_color = match &app.update_status {
+        UpdateStatus::Available { .. } => app.theme.warning,
+        UpdateStatus::UpToDate { .. } => app.theme.success,
+        UpdateStatus::Error(_) => app.theme.error,
+        _ => app.theme.accent,
+    };
+    let update_btn_lbl = if matches!(app.update_status, UpdateStatus::Available { .. }) {
+        " [U] Install Update Now "
+    } else {
+        " [U] Check for Updates "
+    };
+
     let info_lines = vec![
         Line::from(vec![
-            Span::styled("  Version:      ", Style::default().fg(app.theme.fg_muted)),
+            Span::styled("  Updates:      ", Style::default().fg(app.theme.fg_muted)),
             Span::styled(
-                format!("orbit-kb v{}", env!("CARGO_PKG_VERSION")),
+                app.update_status.summary(),
                 Style::default()
-                    .fg(app.theme.accent)
+                    .fg(update_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "   ·  Update via: ",
-                Style::default().fg(app.theme.fg_muted),
-            ),
-            Span::styled("orbit-kb update", Style::default().fg(app.theme.success)),
+        ]),
+        Line::from(vec![
+            Span::styled("  Launcher:     ", Style::default().fg(app.theme.fg_muted)),
+            Span::styled(launcher_badge, Style::default().fg(app.theme.fg)),
         ]),
         Line::from(vec![
             Span::styled("  SSH / Remote: ", Style::default().fg(app.theme.fg_muted)),
-            Span::styled(remote_state, Style::default().fg(app.theme.fg_dim)),
+            Span::styled(
+                if app.config.server.enabled {
+                    "Enabled (press 6 to manage)"
+                } else {
+                    "Off — Local-only mode (optional, press 6)"
+                },
+                Style::default().fg(app.theme.fg_dim),
+            ),
         ]),
+        Line::from(""),
         Line::from(vec![
-            Span::styled("  Vault Root:   ", Style::default().fg(app.theme.fg_muted)),
-            Span::styled(vault_display, Style::default().fg(app.theme.wikilink)),
+            Span::raw("  "),
+            Span::styled(
+                update_btn_lbl,
+                Style::default()
+                    .fg(app.theme.bg)
+                    .bg(app.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("   "),
+            Span::styled(
+                " [I] Install `orbit` & App Launcher ",
+                Style::default()
+                    .fg(app.theme.bg)
+                    .bg(app.theme.accent_secondary)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(Span::styled(
-            "  Tip: Press [V] or type :vault anytime to point Orbit KB at another Obsidian vault.",
+            "  CLI: `orbit` · `orbit daily` · `orbit vault` · `orbit up` · `orbit doctor`",
             Style::default().fg(app.theme.fg_muted),
         )),
     ];
+
+    let info_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(false))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(
+            format!(" Launcher & Updates (v{}) ", env!("CARGO_PKG_VERSION")),
+            app.theme.title_style(false),
+        ));
+    let info_inner = info_block.inner(left_rows[1]);
     let info_box = Paragraph::new(info_lines)
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(border_type)
-                .border_style(app.theme.border_style(false))
-                .style(Style::default().bg(app.theme.bg_panel))
-                .title(Span::styled(
-                    " About & Updates ",
-                    app.theme.title_style(false),
-                )),
-        );
+        .block(info_block);
     f.render_widget(info_box, left_rows[1]);
+
+    // Clickable [U] Update and [I] Install Launcher buttons on row 4 inside info_inner
+    if info_inner.height > 4 {
+        let u_w = update_btn_lbl.len() as u16;
+        app.register_click_region(
+            Rect::new(info_inner.x + 2, info_inner.y + 4, u_w.min(info_inner.width), 1),
+            ClickTarget::TriggerUpdateAction,
+        );
+        let i_x = info_inner.x + 2 + u_w + 3;
+        let i_w = 36u16.min(info_inner.width.saturating_sub(2 + u_w + 3));
+        if i_w > 0 {
+            app.register_click_region(
+                Rect::new(i_x, info_inner.y + 4, i_w, 1),
+                ClickTarget::TriggerInstallLauncher,
+            );
+        }
+    }
 
     // Right: Built-in Orbit Theme Gallery & Swatch Preview
     let mut gallery_lines = vec![

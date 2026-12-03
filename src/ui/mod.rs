@@ -269,7 +269,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 key_row("1..6", "Switch tabs: Vault · Note · Bases · Mind Map · Settings · Remote (SSH)", &app.theme),
                 key_row("V / :vault", "Point Orbit KB to any Obsidian vault or create a starter vault", &app.theme),
                 key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, and full text", &app.theme),
-                key_row(":", "Command prompt (:vault, :new, :daily, :fmt, :fmt-all, :fetch, :remote, :q)", &app.theme),
+                key_row(":", "Command prompt (:vault, :daily, :update, :install, :fmt, :remote, :q)", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),
                 key_row("Alt+D", "Open or create today's Daily Note", &app.theme),
                 key_row("Alt+← / Backspace", "Navigate backward in [[Wikilink]] history", &app.theme),
@@ -427,7 +427,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                     .border_type(border_type)
                     .border_style(Style::default().fg(app.theme.accent))
                     .style(Style::default().bg(app.theme.bg_elevated))
-                    .title(" Command (:vault :w :q :e! :new :daily :fmt :fmt-all :theme :fetch :remote :share :zip) "),
+                    .title(" Command (:vault :daily :update :install :new :fmt :fmt-all :theme :remote :w :q) "),
             );
             f.render_widget(p, rect);
         }

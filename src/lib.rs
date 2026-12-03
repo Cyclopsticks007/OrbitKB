@@ -2,6 +2,7 @@ pub mod app;
 pub mod base;
 pub mod config;
 pub mod editor;
+pub mod launcher;
 pub mod markdown;
 pub mod mindmap;
 pub mod seed;

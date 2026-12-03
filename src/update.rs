@@ -8,6 +8,83 @@ use std::path::Path;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Debug, Clone)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate { version: String },
+    Available { latest: String, url: String },
+    Error(String),
+}
+
+impl UpdateStatus {
+    pub fn summary(&self) -> String {
+        match self {
+            UpdateStatus::Idle => format!("v{} — press [U] to check GitHub", CURRENT_VERSION),
+            UpdateStatus::Checking => "Checking GitHub Releases...".to_string(),
+            UpdateStatus::UpToDate { version } => format!("✓ Up to date (v{})", version),
+            UpdateStatus::Available { latest, .. } => {
+                format!("✦ Update available: v{} → v{} (press [U] to install!)", CURRENT_VERSION, latest)
+            }
+            UpdateStatus::Error(e) => format!("Check failed: {}", e),
+        }
+    }
+}
+
+/// Non-printing async check for the TUI (never writes to stdout while Ratatui owns the screen).
+pub async fn check_latest_release(repo: &str) -> UpdateStatus {
+    let repo = repo.trim().trim_matches('/');
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+    else {
+        return UpdateStatus::Error("HTTP client error".to_string());
+    };
+
+    let mut req = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = &token {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return UpdateStatus::Error(format!("Network error: {}", e)),
+    };
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return UpdateStatus::Error("No public release found (export GITHUB_TOKEN if private)".to_string());
+    }
+    if !resp.status().is_success() {
+        return UpdateStatus::Error(format!("GitHub HTTP {}", resp.status()));
+    }
+
+    match resp.json::<GitHubRelease>().await {
+        Ok(release) => {
+            let latest = release.tag_name.trim_start_matches('v').to_string();
+            if is_newer_version(CURRENT_VERSION, &latest) {
+                UpdateStatus::Available {
+                    latest,
+                    url: release.html_url,
+                }
+            } else {
+                UpdateStatus::UpToDate {
+                    version: CURRENT_VERSION.to_string(),
+                }
+            }
+        }
+        Err(e) => UpdateStatus::Error(format!("Invalid response: {}", e)),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
