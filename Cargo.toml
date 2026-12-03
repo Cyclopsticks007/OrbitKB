@@ -1,0 +1,38 @@
+[package]
+name = "orbit-kb"
+version = "0.2.0"
+edition = "2024"
+description = "Orbit Knowledge Base — Fast terminal-native Second Brain & Obsidian vault companion built with Rust and Ratatui"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Cyclopsticks007/OrbitKB"
+homepage = "https://github.com/Cyclopsticks007/OrbitKB"
+keywords = ["obsidian", "tui", "second-brain", "markdown", "knowledge-base"]
+categories = ["command-line-utilities", "text-editors"]
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+crc32fast = "1.5"
+crossterm = "0.28"
+dirs = "6.0"
+flate2 = "1.1"
+fuzzy-matcher = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+mime_guess = "2.0"
+percent-encoding = "2.3"
+rand = "0.9"
+ratatui = "0.29"
+regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.50", features = ["full"] }
+toml = "0.8"
+unicode-width = "0.2"
+url = "2.5"
+walkdir = "2.5"

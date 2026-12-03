@@ -1,0 +1,428 @@
+use anyhow::Result;
+use image::{ImageBuffer, Rgba};
+use std::fs;
+use std::path::Path;
+
+pub fn seed_sample_vault(root: &Path) -> Result<()> {
+    fs::create_dir_all(root.join("Projects"))?;
+    fs::create_dir_all(root.join("Notes"))?;
+    fs::create_dir_all(root.join("Bases"))?;
+    fs::create_dir_all(root.join("Canvases"))?;
+    fs::create_dir_all(root.join("Attachments"))?;
+
+    // 1. Welcome to Orbit KB.md
+    fs::write(
+        root.join("Welcome to Orbit KB.md"),
+        r#"---
+title: Welcome to Orbit Knowledge Base
+aliases:
+  - Home
+  - Index
+tags:
+  - second-brain
+  - orbit
+  - guide
+status: active
+priority: 1
+owner: "[[Orbit Migration]]"
+---
+
+# Welcome to Orbit Knowledge Base
+
+> [!TIP] Drop-In Obsidian Replacement Over SSH & Cloudflare Tunnel
+> Orbit KB runs natively in your terminal with **Ratatui** and works directly on any existing Obsidian vault folder — zero proprietary lock-in.
+
+## Core Capabilities
+
+| Capability | Status | Keybinding | Reference Note |
+| :--- | :---: | :---: | :--- |
+| Rich Markdown & YAML | Ready | `2` / `p` | [[Second Brain Workflow]] |
+| Smart Table Formatter | Ready | `F` / `Ctrl+T` | [[Orbit Migration\|Migration Plan]] |
+| Obsidian `.base` Views | Ready | `3` / `v` | [[Projects Tracker.base]] |
+| Mind Map, Graph & `.canvas` | Ready | `4` / `m` | [[System Architecture.canvas]] |
+| SSH + Cloudflare Downloads | Ready | `5` / `d` | [[Cloudflare Tunnel Setup]] |
+
+## Quick Checklist
+
+- [x] Point `orbit-kb` at your existing Obsidian vault folder
+- [x] Configure `cloudflared` SSH & optional HTTP download tunnel
+- [ ] Press `/` to fuzzy-search notes, aliases, `#tags`, and full text
+- [ ] Press `4` then `m` to explore your Heading Mind Map, Knowledge Graph, and `.canvas` boards
+
+## Live Embedded `.base` View
+
+```base
+filters:
+  and:
+    - file.hasTag("project")
+views:
+  - type: table
+    name: "Active Initiatives"
+    order:
+      - file.name
+      - status
+      - priority
+      - budget
+```
+
+## Embedded Vault Artwork
+
+![[orbit-badge.png]]
+"#,
+    )?;
+
+    // 2. Projects/Orbit Migration.md
+    fs::write(
+        root.join("Projects/Orbit Migration.md"),
+        r#"---
+title: Orbit Second Brain Migration
+aliases:
+  - Migration
+tags:
+  - project
+  - rust
+  - second-brain
+status: in-progress
+priority: 1
+budget: 1200
+months: 3
+---
+
+# Orbit Second Brain Migration
+
+Migrating our entire corporate engineering knowledge base from desktop Obsidian to **Orbit KB** hosted on our home/cloud Linux server and accessed securely via [[Cloudflare Tunnel Setup]].
+
+## Architecture Pillars
+
+### Storage & Zero Lock-In
+- Plain `.md` files with standard YAML frontmatter
+- Native Obsidian `.base` YAML databases & `.canvas` spatial JSON boards
+- Safe trash directory under `.orbit-kb/trash/`
+
+### Smart Table Engine
+- Automatically detects standard, missing-pipe, and tab-separated tables
+- Preserves `[[Wikilink|Aliases]]` inside table cells without breaking columns!
+
+### Linked Notes
+- Back to [[Welcome to Orbit KB|Home]]
+- Related engineering notes: [[Rust Async Architecture]]
+"#,
+    )?;
+
+    // 3. Projects/Cloudflare Tunnel Setup.md
+    fs::write(
+        root.join("Projects/Cloudflare Tunnel Setup.md"),
+        r#"---
+title: Cloudflare Tunnel & SSH Access
+aliases:
+  - Tunnel
+  - SSH Access
+tags:
+  - project
+  - infra
+  - cloudflare
+status: active
+priority: 1
+budget: 240
+months: 12
+---
+
+# Cloudflare Tunnel & SSH Access
+
+> [!IMPORTANT] Accessing Orbit KB From Restricted Workstations
+> Even when desktop apps like Obsidian are blocked, standard SSH + browser HTTPS over Cloudflare Tunnel lets you read, edit, and transfer files effortlessly.
+
+## SSH Setup
+
+1. Run `orbit-kb /path/to/vault --public-url https://kb.example.com` inside `tmux` on your server.
+2. Expose SSH via Cloudflare Zero Trust (`cloudflared access ssh`) or standard SSH.
+3. Expose port `127.0.0.1:7878` on a Cloudflare Tunnel hostname (`https://kb.example.com -> http://127.0.0.1:7878`) if you want browser file downloads & drag-and-drop uploads!
+
+## File Transfer Matrix
+
+| Direction | Mechanism | Shortcut | Notes |
+| :--- | :--- | :---: | :--- |
+| Server → Laptop | Signed expiring `/dl/<token>/<file>` URL | `d` | Auto-copies URL to laptop clipboard via **OSC 52**! |
+| Server → Laptop | Full Vault `.zip` bundle | `Z` | Streams compressed PKZIP archive |
+| Laptop → Server | Orbit Dark Browser Portal | `P` | Drag-and-drop files over HTTPS into `Attachments/` |
+| Web → Server | Built-in Async URL Fetcher | `u` / `:fetch` | Clips HTML pages to `.md` or saves PDFs/images |
+
+See also [[Orbit Migration]] and [[Welcome to Orbit KB]].
+"#,
+    )?;
+
+    // 4. Projects/Q4 Engineering Roadmap.md
+    fs::write(
+        root.join("Projects/Q4 Engineering Roadmap.md"),
+        r#"---
+title: Q4 Engineering Roadmap
+tags:
+  - project
+  - roadmap
+status: planned
+priority: 2
+budget: 900
+months: 3
+---
+
+# Q4 Engineering Roadmap
+
+## Milestones
+
+- [x] Core Second Brain Vault Indexer & Backlinks
+- [x] Obsidian `.base` Query & Formula Evaluator
+- [ ] Team onboarding runbooks in [[Second Brain Workflow]]
+- [ ] Benchmark latency metrics from [[server-metrics.csv]]
+
+## Service Targets
+
+| Service | P50 Latency | P99 Latency | Owner |
+| :--- | ---: | ---: | :--- |
+| Vault Indexer | 2.1 ms | 8.4 ms | [[Rust Async Architecture]] |
+| Base Query Engine | 0.8 ms | 3.2 ms | [[Orbit Migration]] |
+| Tunnel Transfer | 11.0 ms | 29.5 ms | [[Cloudflare Tunnel Setup]] |
+"#,
+    )?;
+
+    // 5. Notes/Rust Async Architecture.md
+    fs::write(
+        root.join("Notes/Rust Async Architecture.md"),
+        r#"---
+title: Rust Async & TUI Architecture
+tags:
+  - rust
+  - architecture
+  - note
+status: active
+---
+
+# Rust Async & TUI Architecture
+
+Orbit KB pairs synchronous 60fps **Ratatui** rendering on the main thread with background **Tokio** tasks for:
+- **Axum** HTTP signed-token file downloads & multipart/raw browser uploads
+- **Reqwest** (`rustls-tls`) external URL clipping & attachment fetching
+
+Connected to [[Orbit Migration]] and [[Q4 Engineering Roadmap]].
+"#,
+    )?;
+
+    // 6. Notes/Second Brain Workflow.md
+    fs::write(
+        root.join("Notes/Second Brain Workflow.md"),
+        r#"---
+title: Second Brain Zettelkasten Workflow
+aliases:
+  - PARA
+  - Zettelkasten
+tags:
+  - workflow
+  - second-brain
+status: active
+---
+
+# Second Brain Zettelkasten Workflow
+
+## Capture
+- Press `Alt+D` (or `:daily`) to capture fleeting thoughts in today's Daily Note.
+- Press `u` (or `:fetch <url>`) to clip external documentation or PDFs straight into `Attachments/`.
+
+## Connect
+- Link concepts with `[[Wikilinks]]` — typing `[[` in Insert mode triggers live autocomplete!
+- Inspect incoming **Backlinks** and **Unlinked Mentions** in the right drawer (`b`).
+
+## Synthesize
+- Query structured YAML properties in [[Projects Tracker.base]].
+- Map ideas visually in [[System Architecture.canvas]] or press `4` for live Mind Maps!
+"#,
+    )?;
+
+    // 7. Bases/Projects Tracker.base (Authentic Obsidian Bases YAML schema!)
+    fs::write(
+        root.join("Bases/Projects Tracker.base"),
+        r#"filters:
+  and:
+    - file.hasTag("project")
+
+formulas:
+  monthly_burn: "(budget / months).toFixed(2)"
+
+properties:
+  status:
+    displayName: "Status"
+  priority:
+    displayName: "Priority"
+  budget:
+    displayName: "Budget ($)"
+  formula.monthly_burn:
+    displayName: "$ / Month"
+
+views:
+  - type: table
+    name: "Projects Table"
+    groupBy:
+      property: status
+      direction: ASC
+    order:
+      - file.name
+      - status
+      - priority
+      - budget
+      - formula.monthly_burn
+    summaries:
+      budget: Sum
+  - type: kanban
+    name: "Kanban Board"
+    groupBy:
+      property: status
+      direction: ASC
+    order:
+      - file.name
+      - formula.monthly_burn
+  - type: cards
+    name: "Project Cards"
+    order:
+      - file.name
+      - status
+      - budget
+      - formula.monthly_burn
+"#,
+    )?;
+
+    // 8. Bases/Knowledge Index.base
+    fs::write(
+        root.join("Bases/Knowledge Index.base"),
+        r#"filters:
+  and:
+    - 'file.ext == "md"'
+
+views:
+  - type: table
+    name: "All Vault Notes"
+    order:
+      - file.name
+      - file.folder
+      - status
+      - tags
+      - file.backlinks
+    summaries:
+      file.backlinks: Sum
+  - type: list
+    name: "By Folder"
+    groupBy:
+      property: file.folder
+      direction: ASC
+    order:
+      - file.name
+      - tags
+"#,
+    )?;
+
+    // 9. Canvases/System Architecture.canvas (Authentic JSON Canvas 1.0!)
+    fs::write(
+        root.join("Canvases/System Architecture.canvas"),
+        r##"{
+  "nodes": [
+    {
+      "id": "laptop",
+      "type": "text",
+      "x": -380,
+      "y": -60,
+      "width": 250,
+      "height": 120,
+      "color": "5",
+      "text": "# Corporate Laptop\nSSH Client + Browser\n(No Obsidian Needed)"
+    },
+    {
+      "id": "tunnel",
+      "type": "file",
+      "x": -40,
+      "y": -60,
+      "width": 260,
+      "height": 120,
+      "color": "4",
+      "file": "Projects/Cloudflare Tunnel Setup.md"
+    },
+    {
+      "id": "orbit",
+      "type": "file",
+      "x": 310,
+      "y": -140,
+      "width": 270,
+      "height": 120,
+      "color": "6",
+      "file": "Welcome to Orbit KB.md"
+    },
+    {
+      "id": "bases",
+      "type": "file",
+      "x": 310,
+      "y": 40,
+      "width": 270,
+      "height": 120,
+      "color": "2",
+      "file": "Bases/Projects Tracker.base"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "fromNode": "laptop",
+      "fromSide": "right",
+      "toNode": "tunnel",
+      "toSide": "left",
+      "label": "SSH + HTTPS"
+    },
+    {
+      "id": "e2",
+      "fromNode": "tunnel",
+      "fromSide": "right",
+      "toNode": "orbit",
+      "toSide": "left",
+      "label": "Ratatui TUI"
+    },
+    {
+      "id": "e3",
+      "fromNode": "tunnel",
+      "fromSide": "right",
+      "toNode": "bases",
+      "toSide": "left",
+      "label": ".base + Downloads"
+    }
+  ]
+}
+"##,
+    )?;
+
+    // 10. Attachments/server-metrics.csv
+    fs::write(
+        root.join("Attachments/server-metrics.csv"),
+        "Region,Endpoint,RequestsPerSec,P95_ms,Availability\nus-west,ssh-gateway,1420,6.4,99.99%\nus-east,cf-tunnel-dl,890,11.2,99.98%\neu-central,vault-sync,640,14.8,99.97%\n",
+    )?;
+
+    // 11. Attachments/orbit-badge.png — Generate a crisp cosmic Orbit planetary ring icon!
+    let img_w = 48u32;
+    let img_h = 24u32;
+    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(img_w, img_h);
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let fx = (x as f64 - 24.0) / 10.0;
+        let fy = (y as f64 - 12.0) / 6.0;
+        let r2 = fx * fx + fy * fy;
+        // Tilted orbital ring
+        let rx = (x as f64 - 24.0) / 18.0;
+        let ry = ((y as f64 - 12.0) + (x as f64 - 24.0) * 0.22) / 3.2;
+        let ring_d = (rx * rx + ry * ry).sqrt();
+
+        *pixel = if (ring_d - 1.0).abs() < 0.16 {
+            Rgba([168, 85, 247, 255]) // Neon violet orbital ring
+        } else if r2 <= 0.85 {
+            Rgba([56, 189, 248, 255]) // Electric cyan core planet
+        } else if r2 <= 1.25 {
+            Rgba([30, 64, 120, 255]) // Atmospheric glow
+        } else {
+            Rgba([11, 14, 23, 255]) // Deep space obsidian
+        };
+    }
+    img.save(root.join("Attachments/orbit-badge.png"))?;
+
+    Ok(())
+}

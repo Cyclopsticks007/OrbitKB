@@ -1,0 +1,3535 @@
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
+use ratatui::layout::Rect;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+use crate::base::{BaseSpec, BaseViewKind, EvaluatedBaseView, evaluate_base_view, parse_base_yaml};
+use crate::config::{AppConfig, VaultChoice, discover_obsidian_vaults, expand_tilde};
+use crate::editor::{EditorMode, TextEditor};
+use crate::markdown::tables::format_markdown_tables;
+use crate::markdown::{ParsedDocument, parse_markdown_document, toggle_task_on_line};
+use crate::mindmap::canvas::CanvasDoc;
+use crate::mindmap::graph::{GraphOptions, KnowledgeGraph};
+use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind_tree};
+use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode};
+use crate::seed::seed_sample_vault;
+use crate::theme::{IconSet, Theme};
+use crate::transfer::{
+    ShareEntry, TransferEvent, TransferRegistry, copy_to_osc52_clipboard, spawn_transfer_server,
+    spawn_url_fetch,
+};
+use crate::vault::preview::{FilePreview, load_non_md_preview};
+use crate::vault::{FileKind, VaultIndex};
+use crate::yaml::{YamlValue, extract_frontmatter, replace_frontmatter};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveTab {
+    Vault,
+    Note,
+    Bases,
+    MindMap,
+    Settings,
+    Transfers,
+}
+
+impl ActiveTab {
+    pub const ALL: [ActiveTab; 6] = [
+        ActiveTab::Vault,
+        ActiveTab::Note,
+        ActiveTab::Bases,
+        ActiveTab::MindMap,
+        ActiveTab::Settings,
+        ActiveTab::Transfers,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            ActiveTab::Vault => 0,
+            ActiveTab::Note => 1,
+            ActiveTab::Bases => 2,
+            ActiveTab::MindMap => 3,
+            ActiveTab::Settings => 4,
+            ActiveTab::Transfers => 5,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ActiveTab::Vault => "1 Vault",
+            ActiveTab::Note => "2 Note",
+            ActiveTab::Bases => "3 Bases",
+            ActiveTab::MindMap => "4 Mind Map",
+            ActiveTab::Settings => "5 Settings",
+            ActiveTab::Transfers => "6 Remote",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ModalOverlay {
+    None,
+    Help,
+    FuzzySearch {
+        query: String,
+        selected: usize,
+        results: Vec<SearchHit>,
+    },
+    CommandPrompt {
+        input: String,
+    },
+    InputDialog {
+        title: String,
+        prompt: String,
+        value: String,
+        action: InputAction,
+    },
+    PropertyEditor {
+        entries: Vec<(String, String)>,
+        selected: usize,
+        editing_key: bool,
+        editing_active: bool,
+    },
+    SharePopup {
+        entry: ShareEntry,
+        direct_url: String,
+        portal_url: String,
+        copied_osc52: bool,
+    },
+    VaultPicker {
+        detected: Vec<VaultChoice>,
+        selected: usize,
+        custom_path: String,
+        typing_path: bool,
+        is_first_run: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum InputAction {
+    NewNote,
+    NewBase,
+    NewCanvas,
+    RenameFile(String),
+    FetchUrl,
+    SetPublicUrl,
+    SetBindAddr,
+    SetSshHost,
+    SetDailyFolder,
+    SetAttachmentsFolder,
+    AddCanvasNode,
+    AddCanvasFileNode,
+    EditCanvasNode(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub rel_path: String,
+    pub title: String,
+    pub subtitle: String,
+    pub score: i64,
+    pub line: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClickRegion {
+    pub rect: Rect,
+    pub target: ClickTarget,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClickTarget {
+    SwitchTab(ActiveTab),
+    NavigateBack,
+    NavigateForward,
+    FollowWikiLink {
+        target: String,
+        subpath: Option<String>,
+    },
+    ToggleTaskLine(usize),
+    JumpToNoteLine(usize),
+    OpenFile(String),
+    TreeRow(usize),
+    SelectBaseFile(usize),
+    SelectBaseView(usize),
+    CycleBaseLayout,
+    OpenBaseRow(usize),
+    SwitchMindMode(MindMapSubMode),
+    SelectMindNode(usize),
+    SelectGraphNode(usize),
+    SelectCanvasNode(usize),
+    EditorPosition {
+        row: usize,
+        col: usize,
+    },
+    TransferFileRow(usize),
+    ToggleRemoteServer,
+    SettingRow(usize),
+}
+
+pub struct App {
+    pub should_quit: bool,
+    pub pending_external_editor: Option<(PathBuf, usize)>,
+    pub config: AppConfig,
+    pub theme: Theme,
+    pub vault: VaultIndex,
+    pub tab: ActiveTab,
+    pub modal: ModalOverlay,
+    pub status_msg: String,
+    pub click_regions: RefCell<Vec<ClickRegion>>,
+
+    // Vault tab state
+    pub tree_cursor: usize,
+    pub tree_filter: String,
+    pub filtering_tree: bool,
+    pub preview_scroll: u16,
+    pub cached_non_md_preview: Option<(String, FilePreview)>,
+
+    // Active Note & History state
+    pub active_file: Option<String>,
+    pub parsed_note: Option<ParsedDocument>,
+    pub note_scroll: u16,
+    pub selected_link_idx: usize,
+    pub selected_backlink_idx: usize,
+    pub nav_back_stack: Vec<String>,
+    pub nav_forward_stack: Vec<String>,
+    pub editor: Option<TextEditor>,
+
+    // Bases tab state
+    pub selected_base_idx: usize,
+    pub active_base_spec: Option<(String, BaseSpec)>,
+    pub base_view_idx: usize,
+    pub base_kind_override: Option<BaseViewKind>,
+    pub base_row_cursor: usize,
+    pub base_col_cursor: usize,
+    pub evaluated_base: Option<EvaluatedBaseView>,
+
+    // Mind Map / Graph / Canvas state
+    pub mind_mode: MindMapSubMode,
+    pub mind_layout: MindMapLayout,
+    pub mind_compact: bool,
+    pub mind_include_bullets: bool,
+    pub mind_collapsed: HashSet<usize>,
+    pub mind_nodes: Vec<PositionedMindNode>,
+    pub mind_selected_idx: usize,
+    pub mind_pan: (i32, i32),
+
+    pub graph: Option<KnowledgeGraph>,
+    pub graph_local_mode: bool,
+    pub graph_hops: usize,
+    pub graph_layout: GraphLayoutMode,
+    pub graph_show_orphans: bool,
+    pub graph_show_tags: bool,
+    pub graph_filter: String,
+    pub graph_filtering: bool,
+    pub graph_selected_idx: usize,
+    pub graph_zoom: f64,
+    pub graph_pan: (f64, f64),
+
+    pub selected_canvas_idx: usize,
+    pub active_canvas: Option<(String, CanvasDoc)>,
+    pub canvas_selected_node: usize,
+    pub canvas_link_source: Option<usize>,
+    pub canvas_pan: (f64, f64),
+    pub canvas_zoom: f64,
+
+    // Transfers tab state
+    pub transfer_reg: TransferRegistry,
+    pub transfer_rx: mpsc::UnboundedReceiver<TransferEvent>,
+    pub transfer_file_cursor: usize,
+    pub transfer_share_cursor: usize,
+    pub transfer_focus_shares: bool,
+
+    // Settings tab state
+    pub settings_cursor: usize,
+}
+
+impl App {
+    pub fn new(
+        vault: VaultIndex,
+        config: AppConfig,
+        transfer_reg: TransferRegistry,
+        transfer_rx: mpsc::UnboundedReceiver<TransferEvent>,
+    ) -> Self {
+        let theme = Theme::by_name(&config.theme);
+        let mut app = Self {
+            should_quit: false,
+            pending_external_editor: None,
+            config,
+            theme,
+            vault,
+            tab: ActiveTab::Vault,
+            modal: ModalOverlay::None,
+            status_msg: String::from(
+                "Welcome to Orbit KB — [V] switch vault · / search · : commands · ? help",
+            ),
+            click_regions: RefCell::new(Vec::new()),
+            tree_cursor: 0,
+            tree_filter: String::new(),
+            filtering_tree: false,
+            preview_scroll: 0,
+            cached_non_md_preview: None,
+            active_file: None,
+            parsed_note: None,
+            note_scroll: 0,
+            selected_link_idx: 0,
+            selected_backlink_idx: 0,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
+            editor: None,
+            selected_base_idx: 0,
+            active_base_spec: None,
+            base_view_idx: 0,
+            base_kind_override: None,
+            base_row_cursor: 0,
+            base_col_cursor: 0,
+            evaluated_base: None,
+            mind_mode: MindMapSubMode::HeadingTree,
+            mind_layout: MindMapLayout::Radial,
+            mind_compact: false,
+            mind_include_bullets: true,
+            mind_collapsed: HashSet::new(),
+            mind_nodes: Vec::new(),
+            mind_selected_idx: 0,
+            mind_pan: (0, 0),
+            graph: None,
+            graph_local_mode: true,
+            graph_hops: 2,
+            graph_layout: GraphLayoutMode::ForceDirected,
+            graph_show_orphans: true,
+            graph_show_tags: false,
+            graph_filter: String::new(),
+            graph_filtering: false,
+            graph_selected_idx: 0,
+            graph_zoom: 1.0,
+            graph_pan: (0.0, 0.0),
+            selected_canvas_idx: 0,
+            active_canvas: None,
+            canvas_selected_node: 0,
+            canvas_link_source: None,
+            canvas_pan: (0.0, 0.0),
+            canvas_zoom: 1.0,
+            transfer_reg,
+            transfer_rx,
+            transfer_file_cursor: 0,
+            transfer_share_cursor: 0,
+            transfer_focus_shares: false,
+            settings_cursor: 0,
+        };
+
+        // Pre-select Home / Welcome note or first Markdown note
+        let initial_note = app
+            .vault
+            .notes
+            .keys()
+            .find(|k| {
+                let lower = k.to_ascii_lowercase();
+                !lower.contains('/') && (lower.contains("home") || lower.contains("welcome"))
+            })
+            .or_else(|| {
+                app.vault
+                    .notes
+                    .keys()
+                    .find(|k| k.to_ascii_lowercase().contains("welcome"))
+            })
+            .cloned()
+            .or_else(|| app.vault.notes.keys().next().cloned());
+        if let Some(rel) = initial_note {
+            app.load_file(&rel, false);
+        }
+        app.refresh_bases_state();
+        app.refresh_canvas_state();
+        app.refresh_mindmap_and_graph();
+        app
+    }
+
+    pub fn clear_click_regions(&self) {
+        self.click_regions.borrow_mut().clear();
+    }
+
+    pub fn register_click_region(&self, rect: Rect, target: ClickTarget) {
+        if rect.width > 0 && rect.height > 0 {
+            self.click_regions
+                .borrow_mut()
+                .push(ClickRegion { rect, target });
+        }
+    }
+
+    pub fn icons(&self) -> IconSet {
+        self.config.icon_set.icons()
+    }
+
+    pub fn drain_transfer_events(&mut self) {
+        while let Ok(ev) = self.transfer_rx.try_recv() {
+            match ev {
+                TransferEvent::ServerStarted { bound_addr } => {
+                    self.status_msg = format!(
+                        "⚡ Remote/SSH transfer server online at {}",
+                        self.config.effective_base_url(Some(&bound_addr))
+                    );
+                }
+                TransferEvent::ServerStopped => {
+                    self.status_msg = "Remote/SSH transfer server stopped (local-only mode).".to_string();
+                }
+                TransferEvent::ServerFailed { error } => {
+                    self.status_msg = format!("Transfer server warning: {}", error);
+                }
+                TransferEvent::FileDownloaded { rel_path, count } => {
+                    self.status_msg = format!("⇩ Downloaded '{}' ({}x)", rel_path, count);
+                }
+                TransferEvent::FileUploaded {
+                    rel_path,
+                    size_bytes,
+                } => {
+                    let _ = self.vault.rescan();
+                    self.status_msg =
+                        format!("⇧ Uploaded '{}' ({} bytes) into vault!", rel_path, size_bytes);
+                }
+                TransferEvent::FetchSuccess {
+                    rel_path,
+                    size_bytes,
+                } => {
+                    let _ = self.vault.rescan();
+                    self.status_msg =
+                        format!("⇩ Fetched '{}' ({} bytes) into vault!", rel_path, size_bytes);
+                }
+                TransferEvent::FetchError { url, error } => {
+                    self.status_msg = format!("Fetch failed for {}: {}", url, error);
+                }
+            }
+        }
+    }
+
+    pub fn load_file(&mut self, rel_path: &str, push_history: bool) {
+        if push_history {
+            if let Some(prev) = &self.active_file {
+                if prev != rel_path {
+                    self.nav_back_stack.push(prev.clone());
+                    self.nav_forward_stack.clear();
+                }
+            }
+        }
+
+        let Some(vf) = self.vault.files.iter().find(|f| f.rel_path == rel_path).cloned() else {
+            return;
+        };
+
+        self.active_file = Some(rel_path.to_string());
+        self.note_scroll = 0;
+        self.preview_scroll = 0;
+        self.selected_link_idx = 0;
+        self.selected_backlink_idx = 0;
+
+        match vf.kind {
+            FileKind::Markdown => {
+                if let Some(note) = self.vault.notes.get(rel_path) {
+                    self.parsed_note = Some(parse_markdown_document(&note.raw_content));
+                }
+                self.mind_collapsed.clear();
+                self.mind_selected_idx = 0;
+                self.mind_pan = (0, 0);
+                self.refresh_mindmap_and_graph();
+            }
+            FileKind::Base => {
+                if let Some(pos) = self
+                    .vault
+                    .base_files()
+                    .iter()
+                    .position(|b| b.rel_path == rel_path)
+                {
+                    self.selected_base_idx = pos;
+                    self.refresh_bases_state();
+                }
+            }
+            FileKind::Canvas => {
+                if let Some(pos) = self
+                    .vault
+                    .canvas_files()
+                    .iter()
+                    .position(|c| c.rel_path == rel_path)
+                {
+                    self.selected_canvas_idx = pos;
+                    self.refresh_canvas_state();
+                    self.mind_mode = MindMapSubMode::CanvasBoard;
+                }
+            }
+            _ => {
+                let prev = load_non_md_preview(&vf.abs_path, 76, 32);
+                self.cached_non_md_preview = Some((rel_path.to_string(), prev));
+            }
+        }
+    }
+
+    pub fn open_file_and_switch_tab(&mut self, rel_path: &str, push_history: bool) {
+        let kind = self
+            .vault
+            .files
+            .iter()
+            .find(|f| f.rel_path == rel_path)
+            .map(|f| f.kind);
+        self.load_file(rel_path, push_history);
+        match kind {
+            Some(FileKind::Markdown) => self.tab = ActiveTab::Note,
+            Some(FileKind::Base) => self.tab = ActiveTab::Bases,
+            Some(FileKind::Canvas) => {
+                self.mind_mode = MindMapSubMode::CanvasBoard;
+                self.tab = ActiveTab::MindMap;
+            }
+            Some(_) => self.tab = ActiveTab::Vault,
+            None => {}
+        }
+    }
+
+    pub fn refresh_mindmap_and_graph(&mut self) {
+        if let Some(rel) = &self.active_file {
+            if let Some(note) = self.vault.notes.get(rel) {
+                let tree = build_note_mind_tree(
+                    note.display_title(),
+                    &note.raw_content,
+                    self.mind_include_bullets,
+                );
+                self.mind_nodes = layout_mind_tree(
+                    &tree,
+                    &self.mind_collapsed,
+                    self.mind_layout,
+                    self.mind_compact,
+                );
+                if self.mind_selected_idx >= self.mind_nodes.len() {
+                    self.mind_selected_idx = 0;
+                }
+            }
+        }
+        let opts = GraphOptions {
+            local_mode: self.graph_local_mode,
+            max_hops: self.graph_hops,
+            show_orphans: self.graph_show_orphans,
+            show_tags: self.graph_show_tags,
+            layout_mode: self.graph_layout,
+            filter_query: self.graph_filter.clone(),
+        };
+        let g = KnowledgeGraph::build(&self.vault, self.active_file.as_deref(), &opts);
+        if let Some(center) = &self.active_file {
+            if let Some(idx) = g.nodes.iter().position(|n| &n.rel_path == center) {
+                self.graph_selected_idx = idx;
+            } else if self.graph_selected_idx >= g.nodes.len() {
+                self.graph_selected_idx = 0;
+            }
+        } else if self.graph_selected_idx >= g.nodes.len() {
+            self.graph_selected_idx = 0;
+        }
+        self.graph = Some(g);
+    }
+
+    pub fn open_vault_picker(&mut self, is_first_run: bool) {
+        let detected = discover_obsidian_vaults();
+        let typing_path = detected.is_empty();
+        self.modal = ModalOverlay::VaultPicker {
+            detected,
+            selected: 0,
+            custom_path: String::new(),
+            typing_path,
+            is_first_run,
+        };
+    }
+
+    pub fn switch_vault(&mut self, path: PathBuf, save_as_default: bool) {
+        if !path.exists() {
+            if let Err(e) = std::fs::create_dir_all(&path) {
+                self.status_msg = format!("Could not create vault folder: {}", e);
+                return;
+            }
+        }
+        let new_vault = match VaultIndex::scan(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_msg = format!("Failed to open vault '{}': {}", path.display(), e);
+                return;
+            }
+        };
+
+        let mut new_cfg = AppConfig::load(&new_vault.root);
+        // Preserve live remote-server toggle state if user enabled it in session
+        if self.transfer_reg.is_running() {
+            new_cfg.server.enabled = true;
+        }
+        if save_as_default {
+            let _ = new_cfg.record_vault_selection(&new_vault.root);
+        }
+
+        self.transfer_reg.set_vault_root(new_vault.root.clone());
+        self.theme = Theme::by_name(&new_cfg.theme);
+        self.config = new_cfg;
+        self.vault = new_vault;
+        self.tree_cursor = 0;
+        self.tree_filter.clear();
+        self.filtering_tree = false;
+        self.editor = None;
+        self.active_file = None;
+        self.parsed_note = None;
+        self.cached_non_md_preview = None;
+        self.nav_back_stack.clear();
+        self.nav_forward_stack.clear();
+        self.mind_collapsed.clear();
+        self.mind_pan = (0, 0);
+        self.graph_pan = (0.0, 0.0);
+        self.graph_zoom = 1.0;
+        self.canvas_pan = (0.0, 0.0);
+        self.canvas_zoom = 1.0;
+
+        let initial_note = self
+            .vault
+            .notes
+            .keys()
+            .find(|k| {
+                let lower = k.to_ascii_lowercase();
+                !lower.contains('/') && (lower.contains("home") || lower.contains("welcome"))
+            })
+            .cloned()
+            .or_else(|| self.vault.notes.keys().next().cloned());
+        if let Some(rel) = initial_note {
+            self.load_file(&rel, false);
+        }
+        self.refresh_bases_state();
+        self.refresh_canvas_state();
+        self.refresh_mindmap_and_graph();
+        self.tab = ActiveTab::Vault;
+        self.status_msg = format!("◎ Opened vault: {}", self.vault.root.display());
+    }
+
+    pub fn toggle_remote_server(&mut self) {
+        if self.config.server.enabled {
+            self.config.server.enabled = false;
+            self.transfer_reg.stop_server();
+            let _ = self.config.save_to_vault(&self.vault.root);
+            self.status_msg = "SSH & Remote Transfer server disabled (local-only mode).".to_string();
+        } else {
+            self.config.server.enabled = true;
+            spawn_transfer_server(
+                self.transfer_reg.clone(),
+                self.config.server.bind_addr.clone(),
+            );
+            let _ = self.config.save_to_vault(&self.vault.root);
+            self.status_msg = format!(
+                "Starting optional SSH & Remote Transfer server on {}...",
+                self.config.server.bind_addr
+            );
+        }
+    }
+
+    pub fn refresh_bases_state(&mut self) {
+        let base_files: Vec<String> = self
+            .vault
+            .base_files()
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+        if base_files.is_empty() {
+            self.active_base_spec = None;
+            self.evaluated_base = None;
+            return;
+        }
+        if self.selected_base_idx >= base_files.len() {
+            self.selected_base_idx = 0;
+        }
+        let rel = &base_files[self.selected_base_idx];
+        let abs = self.vault.root.join(rel);
+        if let Ok(raw) = std::fs::read_to_string(&abs) {
+            if let Ok(spec) = parse_base_yaml(&raw) {
+                if self.base_view_idx >= spec.views.len() {
+                    self.base_view_idx = 0;
+                }
+                let eval = evaluate_base_view(
+                    &spec,
+                    self.base_view_idx,
+                    self.base_kind_override,
+                    &self.vault,
+                );
+                if self.base_row_cursor >= eval.rows.len() {
+                    self.base_row_cursor = 0;
+                }
+                self.active_base_spec = Some((rel.clone(), spec));
+                self.evaluated_base = Some(eval);
+            }
+        }
+    }
+
+    pub fn refresh_canvas_state(&mut self) {
+        let canvases: Vec<String> = self
+            .vault
+            .canvas_files()
+            .iter()
+            .map(|f| f.rel_path.clone())
+            .collect();
+        if canvases.is_empty() {
+            self.active_canvas = None;
+            return;
+        }
+        if self.selected_canvas_idx >= canvases.len() {
+            self.selected_canvas_idx = 0;
+        }
+        let rel = &canvases[self.selected_canvas_idx];
+        let abs = self.vault.root.join(rel);
+        if let Ok(raw) = std::fs::read_to_string(&abs) {
+            if let Ok(doc) = CanvasDoc::parse_json(&raw) {
+                if self.canvas_selected_node >= doc.nodes.len() {
+                    self.canvas_selected_node = 0;
+                }
+                self.active_canvas = Some((rel.clone(), doc));
+            }
+        }
+    }
+
+    pub fn start_builtin_editor(&mut self, target_rel: Option<String>) {
+        let Some(rel) = target_rel.or_else(|| self.active_file.clone()) else {
+            self.status_msg = "No editable file selected.".to_string();
+            return;
+        };
+        let Some(vf) = self.vault.files.iter().find(|f| f.rel_path == rel) else {
+            return;
+        };
+        if !vf.kind.is_editable_text() {
+            self.status_msg = format!("'{}' is a binary file — press [d] to download.", rel);
+            return;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&vf.abs_path) {
+            self.active_file = Some(rel.clone());
+            self.editor = Some(TextEditor::new(rel.clone(), &raw, self.config.vim_mode));
+            self.tab = ActiveTab::Note;
+            self.status_msg = format!(
+                "Editing {} — Ctrl+S save, Ctrl+T format tables, Ctrl+P toggle split preview, Esc exit",
+                rel
+            );
+        }
+    }
+
+    pub fn save_active_editor(&mut self) -> Result<()> {
+        let Some(ed) = &mut self.editor else {
+            return Ok(());
+        };
+        let formatted_count = if self.config.auto_format_tables_on_save && ed.rel_path.ends_with(".md")
+        {
+            ed.format_tables_in_buffer()
+        } else {
+            0
+        };
+        let content = ed.text();
+        let rel = ed.rel_path.clone();
+        ed.dirty = false;
+        self.vault.save_text_file(&rel, &content)?;
+        self.load_file(&rel, false);
+        self.refresh_bases_state();
+        self.refresh_canvas_state();
+        if formatted_count > 0 {
+            self.status_msg = format!(
+                "✓ Saved {} (auto-formatted {} table{})",
+                rel,
+                formatted_count,
+                if formatted_count == 1 { "" } else { "s" }
+            );
+        } else {
+            self.status_msg = format!("✓ Saved {}", rel);
+        }
+        Ok(())
+    }
+
+    pub fn share_file_or_dir(&mut self, rel_path: &str, is_zip_dir: bool) {
+        if !self.config.server.enabled {
+            self.status_msg =
+                "SSH & Remote server is OFF (optional). Press [6] then [E] to enable file sharing."
+                    .to_string();
+            return;
+        }
+        let entry =
+            self.transfer_reg
+                .create_share(rel_path, is_zip_dir, self.config.server.token_ttl_minutes);
+        let actual_addr = self.transfer_reg.actual_addr();
+        let base_url = self.config.effective_base_url(actual_addr.as_deref());
+        let direct_url = self.transfer_reg.share_url(&base_url, &entry);
+        let portal_url = self.transfer_reg.portal_url(&base_url);
+        let copied_osc52 = if self.config.server.osc52_clipboard {
+            copy_to_osc52_clipboard(&direct_url).is_ok()
+        } else {
+            false
+        };
+        self.status_msg = format!("⇩ Shared '{}' -> {}", entry.download_name, direct_url);
+        self.modal = ModalOverlay::SharePopup {
+            entry,
+            direct_url,
+            portal_url,
+            copied_osc52,
+        };
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        // Global Ctrl+C quit safety
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        // 1. Dispatch Modal Overlays first
+        if !matches!(self.modal, ModalOverlay::None) {
+            self.handle_modal_key(key);
+            return;
+        }
+
+        // 2. Dispatch Active Text Editor if open in Note tab
+        if self.tab == ActiveTab::Note && self.editor.is_some() {
+            self.handle_editor_key(key);
+            return;
+        }
+
+        // 3. Tree inline filter input if active
+        if self.tab == ActiveTab::Vault && self.filtering_tree {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.filtering_tree = false,
+                KeyCode::Backspace => {
+                    self.tree_filter.pop();
+                    self.tree_cursor = 0;
+                }
+                KeyCode::Char(c) => {
+                    self.tree_filter.push(c);
+                    self.tree_cursor = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 3b. Graph inline filter input if active
+        if self.tab == ActiveTab::MindMap
+            && self.mind_mode == MindMapSubMode::KnowledgeGraph
+            && self.graph_filtering
+        {
+            match key.code {
+                KeyCode::Esc => {
+                    self.graph_filtering = false;
+                    self.graph_filter.clear();
+                    self.refresh_mindmap_and_graph();
+                }
+                KeyCode::Enter => {
+                    self.graph_filtering = false;
+                }
+                KeyCode::Backspace => {
+                    self.graph_filter.pop();
+                    self.refresh_mindmap_and_graph();
+                }
+                KeyCode::Char(c) => {
+                    self.graph_filter.push(c);
+                    self.refresh_mindmap_and_graph();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // 4. Global Orbit Navigation & Hotkeys
+        match key.code {
+            KeyCode::Char('q') => {
+                self.should_quit = true;
+                return;
+            }
+            KeyCode::Char('?') => {
+                self.modal = ModalOverlay::Help;
+                return;
+            }
+            KeyCode::Char('V') => {
+                self.open_vault_picker(false);
+                return;
+            }
+            KeyCode::Char('/') => {
+                let results = self.compute_fuzzy_results("");
+                self.modal = ModalOverlay::FuzzySearch {
+                    query: String::new(),
+                    selected: 0,
+                    results,
+                };
+                return;
+            }
+            KeyCode::Char(':') => {
+                self.modal = ModalOverlay::CommandPrompt {
+                    input: String::new(),
+                };
+                return;
+            }
+            KeyCode::Char('1') => {
+                self.tab = ActiveTab::Vault;
+                return;
+            }
+            KeyCode::Char('2') => {
+                self.tab = ActiveTab::Note;
+                return;
+            }
+            KeyCode::Char('3') => {
+                self.refresh_bases_state();
+                self.tab = ActiveTab::Bases;
+                return;
+            }
+            KeyCode::Char('4') => {
+                self.refresh_mindmap_and_graph();
+                self.tab = ActiveTab::MindMap;
+                return;
+            }
+            KeyCode::Char('5') => {
+                self.tab = ActiveTab::Settings;
+                return;
+            }
+            KeyCode::Char('6') => {
+                self.tab = ActiveTab::Transfers;
+                return;
+            }
+            KeyCode::Char('t') => {
+                let next = Theme::next_name(self.theme.name);
+                self.config.theme = next.to_string();
+                self.theme = Theme::by_name(next);
+                self.status_msg = format!("Theme → {}", self.theme.name);
+                return;
+            }
+            KeyCode::Char('T') => {
+                let prev = Theme::prev_name(self.theme.name);
+                self.config.theme = prev.to_string();
+                self.theme = Theme::by_name(prev);
+                self.status_msg = format!("Theme → {}", self.theme.name);
+                return;
+            }
+            KeyCode::Char('i') => {
+                self.config.icon_set = self.config.icon_set.next();
+                self.status_msg = format!("Icons → {}", self.config.icon_set.label());
+                return;
+            }
+            KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::ALT) => {
+                if let Ok(rel) = self
+                    .vault
+                    .open_or_create_daily_note(&self.config.daily_notes_folder)
+                {
+                    self.open_file_and_switch_tab(&rel, true);
+                    self.status_msg = format!("Opened daily note {}", rel);
+                }
+                return;
+            }
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.navigate_back();
+                return;
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.navigate_forward();
+                return;
+            }
+            _ => {}
+        }
+
+        // 5. Tab-specific handlers
+        match self.tab {
+            ActiveTab::Vault => self.handle_vault_tab_key(key),
+            ActiveTab::Note => self.handle_note_tab_key(key),
+            ActiveTab::Bases => self.handle_bases_tab_key(key),
+            ActiveTab::MindMap => self.handle_mindmap_tab_key(key),
+            ActiveTab::Transfers => self.handle_transfers_tab_key(key),
+            ActiveTab::Settings => self.handle_settings_tab_key(key),
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent, area_width: u16, _area_height: u16) {
+        if !matches!(self.modal, ModalOverlay::None) {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                // Click outside or dismiss simple modals via Esc; leave modal open unless handled
+            }
+            return;
+        }
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Hit-test exact rendered click regions in reverse paint order (topmost wins!)
+                let hit = {
+                    let regions = self.click_regions.borrow();
+                    regions
+                        .iter()
+                        .rev()
+                        .find(|r| {
+                            mouse.column >= r.rect.x
+                                && mouse.column < r.rect.x.saturating_add(r.rect.width)
+                                && mouse.row >= r.rect.y
+                                && mouse.row < r.rect.y.saturating_add(r.rect.height)
+                        })
+                        .map(|r| r.target.clone())
+                };
+
+                if let Some(target) = hit {
+                    self.activate_click_target(target);
+                }
+            }
+            MouseEventKind::ScrollDown => match self.tab {
+                ActiveTab::Vault => {
+                    if mouse.column < (area_width * 32 / 100) {
+                        let max = self
+                            .vault
+                            .build_tree_rows(&self.tree_filter)
+                            .len()
+                            .saturating_sub(1);
+                        self.tree_cursor = (self.tree_cursor + 1).min(max);
+                        self.preview_selected_tree_row();
+                    } else {
+                        self.preview_scroll = self.preview_scroll.saturating_add(3);
+                    }
+                }
+                ActiveTab::Note => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.move_down(3);
+                    } else {
+                        self.note_scroll = self.note_scroll.saturating_add(3);
+                    }
+                }
+                ActiveTab::MindMap => match self.mind_mode {
+                    MindMapSubMode::HeadingTree => self.mind_pan.1 += 2,
+                    MindMapSubMode::KnowledgeGraph => {
+                        self.graph_zoom = (self.graph_zoom * 0.9).max(0.25);
+                    }
+                    MindMapSubMode::CanvasBoard => {
+                        self.canvas_zoom = (self.canvas_zoom * 0.9).max(0.2);
+                    }
+                },
+                _ => {}
+            },
+            MouseEventKind::ScrollUp => match self.tab {
+                ActiveTab::Vault => {
+                    if mouse.column < (area_width * 32 / 100) {
+                        self.tree_cursor = self.tree_cursor.saturating_sub(1);
+                        self.preview_selected_tree_row();
+                    } else {
+                        self.preview_scroll = self.preview_scroll.saturating_sub(3);
+                    }
+                }
+                ActiveTab::Note => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.move_up(3);
+                    } else {
+                        self.note_scroll = self.note_scroll.saturating_sub(3);
+                    }
+                }
+                ActiveTab::MindMap => match self.mind_mode {
+                    MindMapSubMode::HeadingTree => self.mind_pan.1 = (self.mind_pan.1 - 2).max(0),
+                    MindMapSubMode::KnowledgeGraph => {
+                        self.graph_zoom = (self.graph_zoom * 1.1).min(4.0);
+                    }
+                    MindMapSubMode::CanvasBoard => {
+                        self.canvas_zoom = (self.canvas_zoom * 1.1).min(4.0);
+                    }
+                },
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn activate_click_target(&mut self, target: ClickTarget) {
+        match target {
+            ClickTarget::SwitchTab(t) => {
+                self.tab = t;
+                if t == ActiveTab::Bases {
+                    self.refresh_bases_state();
+                } else if t == ActiveTab::MindMap {
+                    self.refresh_mindmap_and_graph();
+                }
+            }
+            ClickTarget::NavigateBack => self.navigate_back(),
+            ClickTarget::NavigateForward => self.navigate_forward(),
+            ClickTarget::FollowWikiLink { target, subpath } => {
+                self.follow_wikilink_target(&target, subpath.as_deref());
+            }
+            ClickTarget::ToggleTaskLine(line) => {
+                self.toggle_task_at_line(line);
+            }
+            ClickTarget::JumpToNoteLine(line) => {
+                self.note_scroll = line as u16;
+                self.tab = ActiveTab::Note;
+            }
+            ClickTarget::OpenFile(rel) => {
+                self.open_file_and_switch_tab(&rel, true);
+            }
+            ClickTarget::TreeRow(idx) => {
+                let rows = self.vault.build_tree_rows(&self.tree_filter);
+                if let Some(row) = rows.get(idx) {
+                    let already_selected = self.tree_cursor == idx;
+                    self.tree_cursor = idx;
+                    if row.is_dir {
+                        let p = row.rel_path.clone();
+                        self.vault.toggle_dir(&p);
+                    } else if already_selected {
+                        let p = row.rel_path.clone();
+                        self.open_file_and_switch_tab(&p, true);
+                    } else {
+                        let p = row.rel_path.clone();
+                        self.load_file(&p, false);
+                    }
+                }
+            }
+            ClickTarget::SelectBaseFile(idx) => {
+                self.selected_base_idx = idx;
+                self.base_view_idx = 0;
+                self.base_kind_override = None;
+                self.base_row_cursor = 0;
+                self.refresh_bases_state();
+            }
+            ClickTarget::SelectBaseView(idx) => {
+                self.base_view_idx = idx;
+                self.base_kind_override = None;
+                self.base_row_cursor = 0;
+                self.refresh_bases_state();
+            }
+            ClickTarget::CycleBaseLayout => {
+                let cur = self
+                    .evaluated_base
+                    .as_ref()
+                    .map(|e| e.kind)
+                    .unwrap_or(BaseViewKind::Table);
+                self.base_kind_override = Some(cur.next());
+                self.refresh_bases_state();
+            }
+            ClickTarget::OpenBaseRow(row_idx) => {
+                self.base_row_cursor = row_idx;
+                if let Some(rel) = self
+                    .evaluated_base
+                    .as_ref()
+                    .and_then(|e| e.rows.get(row_idx))
+                    .map(|r| r.rel_path.clone())
+                {
+                    self.open_file_and_switch_tab(&rel, true);
+                }
+            }
+            ClickTarget::SwitchMindMode(mode) => {
+                self.mind_mode = mode;
+                self.status_msg = format!("Mind Map Mode → {}", mode.label());
+            }
+            ClickTarget::SelectMindNode(idx) => {
+                let already = self.mind_selected_idx == idx;
+                self.mind_selected_idx = idx;
+                if already {
+                    if let Some(node) = self.mind_nodes.get(idx) {
+                        self.note_scroll = node.source_line as u16;
+                        self.tab = ActiveTab::Note;
+                    }
+                }
+            }
+            ClickTarget::SelectGraphNode(idx) => {
+                let already = self.graph_selected_idx == idx;
+                self.graph_selected_idx = idx;
+                if already {
+                    if let Some(node) = self
+                        .graph
+                        .as_ref()
+                        .and_then(|g| g.nodes.get(idx))
+                        .cloned()
+                    {
+                        if !node.is_tag_node {
+                            self.open_file_and_switch_tab(&node.rel_path, true);
+                        }
+                    }
+                }
+            }
+            ClickTarget::SelectCanvasNode(idx) => {
+                let already = self.canvas_selected_node == idx;
+                self.canvas_selected_node = idx;
+                if already {
+                    let file_target = self
+                        .active_canvas
+                        .as_ref()
+                        .and_then(|(_, d)| d.nodes.get(idx))
+                        .and_then(|n| n.file.clone());
+                    if let Some(f) = file_target {
+                        if let Some(resolved) = self.vault.resolve_link_target(&f) {
+                            self.open_file_and_switch_tab(&resolved, true);
+                        }
+                    }
+                }
+            }
+            ClickTarget::EditorPosition { row, col } => {
+                if let Some(ed) = &mut self.editor {
+                    ed.cursor_row = row.min(ed.lines.len().saturating_sub(1));
+                    ed.cursor_col = col.min(ed.line_char_len(ed.cursor_row));
+                }
+            }
+            ClickTarget::TransferFileRow(idx) => {
+                let already = !self.transfer_focus_shares && self.transfer_file_cursor == idx;
+                self.transfer_focus_shares = false;
+                self.transfer_file_cursor = idx;
+                if already {
+                    if let Some(vf) = self.vault.files.get(idx).cloned() {
+                        self.share_file_or_dir(&vf.rel_path, false);
+                    }
+                }
+            }
+            ClickTarget::ToggleRemoteServer => {
+                self.toggle_remote_server();
+            }
+            ClickTarget::SettingRow(idx) => {
+                self.settings_cursor = idx;
+                self.adjust_setting(true);
+            }
+        }
+    }
+
+    pub fn toggle_task_at_line(&mut self, line: usize) {
+        let Some(rel) = self.active_file.clone() else {
+            return;
+        };
+        if let Some(note) = self.vault.notes.get(&rel) {
+            if let Some(updated) = toggle_task_on_line(&note.raw_content, line) {
+                if self.vault.save_text_file(&rel, &updated).is_ok() {
+                    self.load_file(&rel, false);
+                    self.status_msg = format!("Toggled task on line {}", line + 1);
+                }
+            }
+        }
+    }
+
+    pub fn follow_wikilink_target(&mut self, target: &str, subpath: Option<&str>) {
+        // Same-note `#Heading` jump!
+        if target.is_empty() {
+            if let Some(sub) = subpath {
+                self.jump_to_heading_in_current_note(sub);
+            }
+            return;
+        }
+
+        if let Some(resolved_rel) = self.vault.resolve_link_target(target) {
+            self.open_file_and_switch_tab(&resolved_rel, true);
+            if let Some(sub) = subpath {
+                self.jump_to_heading_in_current_note(sub);
+            }
+            self.status_msg = format!("→ Opened {}", resolved_rel);
+        } else {
+            // Create unresolved note on demand — just like Obsidian!
+            let new_rel = if target.ends_with(".md") {
+                target.to_string()
+            } else {
+                format!("{}.md", target)
+            };
+            let tpl = format!(
+                "---\ntitle: \"{}\"\ncreated: {}\n---\n\n# {}\n\n",
+                target,
+                chrono::Local::now().format("%Y-%m-%d"),
+                target
+            );
+            if let Ok(created_rel) = self.vault.create_file(&new_rel, &tpl) {
+                self.open_file_and_switch_tab(&created_rel, true);
+                self.status_msg = format!("✦ Created new linked note '{}'", created_rel);
+            }
+        }
+    }
+
+    fn handle_vault_tab_key(&mut self, key: KeyEvent) {
+        let rows = self.vault.build_tree_rows(&self.tree_filter);
+        let max_idx = rows.len().saturating_sub(1);
+        if self.tree_cursor > max_idx {
+            self.tree_cursor = max_idx;
+        }
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.tree_cursor = (self.tree_cursor + 1).min(max_idx);
+                self.preview_selected_tree_row();
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.tree_cursor = self.tree_cursor.saturating_sub(1);
+                self.preview_selected_tree_row();
+            }
+            KeyCode::PageDown => {
+                self.preview_scroll = self.preview_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(10);
+            }
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                self.activate_selected_tree_row(true);
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    if row.is_dir && row.is_expanded {
+                        self.vault.toggle_dir(&row.rel_path);
+                    } else if let Some((parent, _)) = row.rel_path.rsplit_once('/') {
+                        self.vault.expanded_dirs.remove(parent);
+                        let updated = self.vault.build_tree_rows(&self.tree_filter);
+                        if let Some(pidx) = updated.iter().position(|r| r.rel_path == parent) {
+                            self.tree_cursor = pidx;
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                self.filtering_tree = true;
+            }
+            KeyCode::Esc => {
+                self.tree_filter.clear();
+                self.tree_cursor = 0;
+            }
+            KeyCode::Char('n') => {
+                self.open_new_note_dialog();
+            }
+            KeyCode::Char('B') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "New Obsidian .base Database".to_string(),
+                    prompt: "Path (e.g. Bases/Tasks.base):".to_string(),
+                    value: "Bases/New View.base".to_string(),
+                    action: InputAction::NewBase,
+                };
+            }
+            KeyCode::Char('C') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "New Obsidian .canvas Board".to_string(),
+                    prompt: "Path (e.g. Canvases/Brainstorm.canvas):".to_string(),
+                    value: "Canvases/New Board.canvas".to_string(),
+                    action: InputAction::NewCanvas,
+                };
+            }
+            KeyCode::Char('e') => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    if !row.is_dir {
+                        self.start_builtin_editor(Some(row.rel_path.clone()));
+                    }
+                }
+            }
+            KeyCode::Char('E') => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    if !row.is_dir {
+                        self.pending_external_editor =
+                            Some((self.vault.root.join(&row.rel_path), 1));
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    if !row.is_dir {
+                        self.modal = ModalOverlay::InputDialog {
+                            title: "Rename File (Auto-Updates [[Wikilinks]])".to_string(),
+                            prompt: format!("Rename '{}' to:", row.rel_path),
+                            value: row.name.clone(),
+                            action: InputAction::RenameFile(row.rel_path.clone()),
+                        };
+                    }
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    if !row.is_dir {
+                        let rel = row.rel_path.clone();
+                        match self.vault.trash_file(&rel) {
+                            Ok(_) => {
+                                self.status_msg =
+                                    format!("Moved '{}' safely to .orbit-kb/trash/", rel);
+                            }
+                            Err(e) => self.status_msg = format!("Trash error: {}", e),
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(row) = rows.get(self.tree_cursor) {
+                    self.share_file_or_dir(&row.rel_path, row.is_dir);
+                }
+            }
+            KeyCode::Char('u') => {
+                self.open_fetch_url_dialog();
+            }
+            KeyCode::Char('R') => {
+                let _ = self.vault.rescan();
+                self.refresh_bases_state();
+                self.refresh_canvas_state();
+                self.refresh_mindmap_and_graph();
+                self.status_msg = "Vault re-indexed.".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    fn preview_selected_tree_row(&mut self) {
+        let rows = self.vault.build_tree_rows(&self.tree_filter);
+        if let Some(row) = rows.get(self.tree_cursor) {
+            if !row.is_dir {
+                let rel = row.rel_path.clone();
+                self.load_file(&rel, false);
+            }
+        }
+    }
+
+    fn activate_selected_tree_row(&mut self, switch_tab: bool) {
+        let rows = self.vault.build_tree_rows(&self.tree_filter);
+        if let Some(row) = rows.get(self.tree_cursor) {
+            if row.is_dir {
+                let path = row.rel_path.clone();
+                self.vault.toggle_dir(&path);
+            } else if switch_tab {
+                let path = row.rel_path.clone();
+                self.open_file_and_switch_tab(&path, true);
+            } else {
+                let path = row.rel_path.clone();
+                self.load_file(&path, false);
+            }
+        }
+    }
+
+    fn handle_note_tab_key(&mut self, key: KeyEvent) {
+        let link_count = self
+            .active_file
+            .as_ref()
+            .and_then(|r| self.vault.notes.get(r))
+            .map(|n| n.wikilinks.len())
+            .unwrap_or(0);
+
+        let backlink_count = self
+            .active_file
+            .as_ref()
+            .and_then(|r| self.vault.backlinks.get(r))
+            .map(|b| b.len())
+            .unwrap_or(0);
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.note_scroll = self.note_scroll.saturating_add(2);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.note_scroll = self.note_scroll.saturating_sub(2);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ')
+                if key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.note_scroll = self.note_scroll.saturating_add(15);
+            }
+            KeyCode::PageDown => {
+                self.note_scroll = self.note_scroll.saturating_add(15);
+            }
+            KeyCode::PageUp => {
+                self.note_scroll = self.note_scroll.saturating_sub(15);
+            }
+            KeyCode::Char('g') => {
+                self.note_scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                self.note_scroll = self.note_scroll.saturating_add(500);
+            }
+            KeyCode::Char('e') => {
+                self.start_builtin_editor(None);
+            }
+            KeyCode::Char('E') => {
+                if let Some(rel) = &self.active_file {
+                    self.pending_external_editor = Some((self.vault.root.join(rel), 1));
+                }
+            }
+            KeyCode::Char('F') => {
+                self.format_tables_in_active_note();
+            }
+            KeyCode::Char('p') => {
+                self.open_property_editor();
+            }
+            KeyCode::Char('b') => {
+                self.config.show_backlinks_panel = !self.config.show_backlinks_panel;
+            }
+            KeyCode::Tab => {
+                if link_count > 0 {
+                    self.selected_link_idx = (self.selected_link_idx + 1) % link_count;
+                }
+            }
+            KeyCode::BackTab => {
+                if link_count > 0 {
+                    self.selected_link_idx =
+                        (self.selected_link_idx + link_count - 1) % link_count;
+                }
+            }
+            KeyCode::Enter => {
+                self.follow_selected_wikilink();
+            }
+            KeyCode::Backspace => {
+                self.navigate_back();
+            }
+            KeyCode::Char(']') => {
+                if backlink_count > 0 {
+                    self.selected_backlink_idx = (self.selected_backlink_idx + 1) % backlink_count;
+                }
+            }
+            KeyCode::Char('[') => {
+                if backlink_count > 0 {
+                    self.selected_backlink_idx =
+                        (self.selected_backlink_idx + backlink_count - 1) % backlink_count;
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(rel) = self.active_file.clone() {
+                    if let Some(bl) = self
+                        .vault
+                        .backlinks
+                        .get(&rel)
+                        .and_then(|list| list.get(self.selected_backlink_idx))
+                        .cloned()
+                    {
+                        self.open_file_and_switch_tab(&bl.source_rel_path, true);
+                    }
+                }
+            }
+            KeyCode::Char(' ') => {
+                // Toggle first unchecked or next task in active note!
+                self.toggle_first_or_visible_task();
+            }
+            KeyCode::Char('d') => {
+                if let Some(rel) = self.active_file.clone() {
+                    self.share_file_or_dir(&rel, false);
+                }
+            }
+            KeyCode::Char('m') => {
+                self.mind_mode = MindMapSubMode::HeadingTree;
+                self.refresh_mindmap_and_graph();
+                self.tab = ActiveTab::MindMap;
+            }
+            KeyCode::Char('n') => {
+                self.open_new_note_dialog();
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_first_or_visible_task(&mut self) {
+        let Some(rel) = self.active_file.clone() else {
+            return;
+        };
+        let Some(doc) = &self.parsed_note else {
+            return;
+        };
+        let Some(task) = doc
+            .tasks
+            .iter()
+            .find(|t| !t.checked)
+            .or_else(|| doc.tasks.first())
+            .cloned()
+        else {
+            self.status_msg = "No task checkboxes (- [ ]) in this note.".to_string();
+            return;
+        };
+        if let Some(note) = self.vault.notes.get(&rel) {
+            if let Some(updated) = toggle_task_on_line(&note.raw_content, task.line) {
+                if self.vault.save_text_file(&rel, &updated).is_ok() {
+                    self.load_file(&rel, false);
+                    self.status_msg = format!(
+                        "{} {}",
+                        if !task.checked { "☑ Completed:" } else { "☐ Reopened:" },
+                        task.text
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn format_tables_in_active_note(&mut self) {
+        let Some(rel) = self.active_file.clone() else {
+            return;
+        };
+        let Some(note) = self.vault.notes.get(&rel) else {
+            return;
+        };
+        let (formatted, count) = format_markdown_tables(&note.raw_content);
+        if count > 0 {
+            if self.vault.save_text_file(&rel, &formatted).is_ok() {
+                self.load_file(&rel, false);
+                self.status_msg = format!("✦ Formatted {} table(s) in {}", count, rel);
+            }
+        } else {
+            self.status_msg = "No Markdown tables found in current note.".to_string();
+        }
+    }
+
+    fn follow_selected_wikilink(&mut self) {
+        let Some(cur_rel) = self.active_file.clone() else {
+            return;
+        };
+        let Some(wl) = self
+            .vault
+            .notes
+            .get(&cur_rel)
+            .and_then(|n| n.wikilinks.get(self.selected_link_idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.follow_wikilink_target(&wl.target, wl.subpath.as_deref());
+    }
+
+    fn jump_to_heading_in_current_note(&mut self, heading_query: &str) {
+        if let Some(doc) = &self.parsed_note {
+            let q = heading_query.trim_start_matches('^').to_ascii_lowercase();
+            if let Some(h) = doc
+                .headings
+                .iter()
+                .find(|h| h.text.to_ascii_lowercase().contains(&q))
+            {
+                self.note_scroll = h.line as u16;
+                self.status_msg = format!("Jumped to § {}", h.text);
+            }
+        }
+    }
+
+    fn navigate_back(&mut self) {
+        if let Some(prev) = self.nav_back_stack.pop() {
+            if let Some(cur) = &self.active_file {
+                self.nav_forward_stack.push(cur.clone());
+            }
+            self.open_file_and_switch_tab(&prev, false);
+        }
+    }
+
+    fn navigate_forward(&mut self) {
+        if let Some(next) = self.nav_forward_stack.pop() {
+            if let Some(cur) = &self.active_file {
+                self.nav_back_stack.push(cur.clone());
+            }
+            self.open_file_and_switch_tab(&next, false);
+        }
+    }
+
+    fn handle_editor_key(&mut self, key: KeyEvent) {
+        // Global editor shortcuts (work in BOTH Normal and Insert modes!)
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('s') => {
+                    if let Err(e) = self.save_active_editor() {
+                        self.status_msg = format!("Save error: {}", e);
+                    }
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    if let Some(ed) = &mut self.editor {
+                        let c = ed.format_tables_in_buffer();
+                        self.status_msg =
+                            format!("✦ Formatted {} Markdown table(s) in buffer", c);
+                    }
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.insert_table_skeleton();
+                        self.status_msg = "Inserted 3×2 Markdown table".to_string();
+                    }
+                    return;
+                }
+                KeyCode::Char('p') => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.split_preview = !ed.split_preview;
+                    }
+                    return;
+                }
+                KeyCode::Char('z') => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.undo();
+                    }
+                    return;
+                }
+                KeyCode::Char('y') | KeyCode::Char('r') => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.redo();
+                    }
+                    return;
+                }
+                KeyCode::Char('q') => {
+                    self.close_editor();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Check `[[Wikilink]]` autocomplete navigation when active in Insert mode!
+        let wl_candidates = self.editor_wikilink_candidates();
+        if !wl_candidates.is_empty() {
+            match key.code {
+                KeyCode::Tab | KeyCode::Enter => {
+                    let idx = self
+                        .editor
+                        .as_ref()
+                        .map(|e| e.autocomplete_idx)
+                        .unwrap_or(0)
+                        .min(wl_candidates.len() - 1);
+                    let chosen = wl_candidates[idx].clone();
+                    if let Some(ed) = &mut self.editor {
+                        ed.complete_wikilink(&chosen);
+                    }
+                    return;
+                }
+                KeyCode::Down => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.autocomplete_idx = (ed.autocomplete_idx + 1) % wl_candidates.len();
+                    }
+                    return;
+                }
+                KeyCode::Up => {
+                    if let Some(ed) = &mut self.editor {
+                        ed.autocomplete_idx =
+                            (ed.autocomplete_idx + wl_candidates.len() - 1) % wl_candidates.len();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(ed) = &mut self.editor else {
+            return;
+        };
+
+        // Standard cursor keys work identically in Normal and Insert modes
+        match key.code {
+            KeyCode::Up => {
+                ed.move_up(1);
+                return;
+            }
+            KeyCode::Down => {
+                ed.move_down(1);
+                return;
+            }
+            KeyCode::Left => {
+                ed.move_left();
+                return;
+            }
+            KeyCode::Right => {
+                ed.move_right();
+                return;
+            }
+            KeyCode::Home => {
+                ed.cursor_col = 0;
+                return;
+            }
+            KeyCode::End => {
+                ed.cursor_col = ed.line_char_len(ed.cursor_row);
+                return;
+            }
+            KeyCode::PageUp => {
+                ed.move_up(15);
+                return;
+            }
+            KeyCode::PageDown => {
+                ed.move_down(15);
+                return;
+            }
+            _ => {}
+        }
+
+        match ed.mode {
+            EditorMode::Insert => match key.code {
+                KeyCode::Esc => {
+                    if self.config.vim_mode {
+                        ed.mode = EditorMode::Normal;
+                        ed.cursor_col = ed.cursor_col.saturating_sub(1);
+                    } else {
+                        self.close_editor();
+                    }
+                }
+                KeyCode::Enter => ed.insert_newline(),
+                KeyCode::Backspace => ed.backspace(),
+                KeyCode::Delete => ed.delete_char(),
+                KeyCode::Tab => ed.insert_str("  "),
+                KeyCode::Char(c) => ed.insert_char(c),
+                _ => {}
+            },
+            EditorMode::Normal => {
+                if let Some(prev) = ed.pending_key.take() {
+                    match (prev, key.code) {
+                        ('g', KeyCode::Char('g')) => {
+                            ed.cursor_row = 0;
+                            ed.clamp_col();
+                        }
+                        ('d', KeyCode::Char('d')) => {
+                            let yanked = ed.delete_current_line();
+                            if self.config.server.osc52_clipboard {
+                                let _ = copy_to_osc52_clipboard(&yanked);
+                            }
+                        }
+                        ('y', KeyCode::Char('y')) => {
+                            let line = ed.lines[ed.cursor_row].clone();
+                            ed.yank_buffer = Some(line.clone());
+                            if self.config.server.osc52_clipboard {
+                                let _ = copy_to_osc52_clipboard(&line);
+                            }
+                            self.status_msg = "Yanked line".to_string();
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
+                match key.code {
+                    KeyCode::Esc => self.close_editor(),
+                    KeyCode::Char('h') => ed.move_left(),
+                    KeyCode::Char('j') => ed.move_down(1),
+                    KeyCode::Char('k') => ed.move_up(1),
+                    KeyCode::Char('l') => ed.move_right(),
+                    KeyCode::Char('w') => ed.move_word_forward(),
+                    KeyCode::Char('b') => ed.move_word_backward(),
+                    KeyCode::Char('0') => ed.cursor_col = 0,
+                    KeyCode::Char('$') => ed.cursor_col = ed.line_char_len(ed.cursor_row),
+                    KeyCode::Char('G') => {
+                        ed.cursor_row = ed.lines.len().saturating_sub(1);
+                        ed.clamp_col();
+                    }
+                    KeyCode::Char('g') | KeyCode::Char('d') | KeyCode::Char('y') => {
+                        if let KeyCode::Char(c) = key.code {
+                            ed.pending_key = Some(c);
+                        }
+                    }
+                    KeyCode::Char('i') => ed.mode = EditorMode::Insert,
+                    KeyCode::Char('I') => {
+                        ed.cursor_col = 0;
+                        ed.mode = EditorMode::Insert;
+                    }
+                    KeyCode::Char('a') => {
+                        let len = ed.line_char_len(ed.cursor_row);
+                        if ed.cursor_col < len {
+                            ed.cursor_col += 1;
+                        }
+                        ed.mode = EditorMode::Insert;
+                    }
+                    KeyCode::Char('A') => {
+                        ed.cursor_col = ed.line_char_len(ed.cursor_row);
+                        ed.mode = EditorMode::Insert;
+                    }
+                    KeyCode::Char('o') => ed.open_line(true),
+                    KeyCode::Char('O') => ed.open_line(false),
+                    KeyCode::Char('x') => ed.delete_char(),
+                    KeyCode::Char('p') => ed.paste_line(true),
+                    KeyCode::Char('P') => ed.paste_line(false),
+                    KeyCode::Char('u') => {
+                        ed.undo();
+                    }
+                    KeyCode::Char(':') => {
+                        self.modal = ModalOverlay::CommandPrompt {
+                            input: String::new(),
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn close_editor(&mut self) {
+        if self.editor.as_ref().is_some_and(|e| e.dirty) {
+            let _ = self.save_active_editor();
+        }
+        self.editor = None;
+    }
+
+    pub fn editor_wikilink_candidates(&self) -> Vec<String> {
+        let Some(ed) = &self.editor else {
+            return Vec::new();
+        };
+        let Some(q) = ed.active_wikilink_query() else {
+            return Vec::new();
+        };
+        let ql = q.to_ascii_lowercase();
+        let mut items: Vec<String> = self
+            .vault
+            .notes
+            .values()
+            .map(|n| n.stem.clone())
+            .chain(
+                self.vault
+                    .files
+                    .iter()
+                    .filter(|f| f.kind != FileKind::Markdown)
+                    .map(|f| f.name.clone()),
+            )
+            .filter(|name| ql.is_empty() || name.to_ascii_lowercase().contains(&ql))
+            .collect();
+        items.sort_by_key(|s| s.to_ascii_lowercase());
+        items.dedup();
+        items.truncate(8);
+        items
+    }
+
+    fn handle_bases_tab_key(&mut self, key: KeyEvent) {
+        let base_count = self.vault.base_files().len();
+        let row_count = self
+            .evaluated_base
+            .as_ref()
+            .map(|e| e.rows.len())
+            .unwrap_or(0);
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if row_count > 0 {
+                    self.base_row_cursor = (self.base_row_cursor + 1).min(row_count - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.base_row_cursor = self.base_row_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(']') => {
+                if base_count > 0 {
+                    self.selected_base_idx = (self.selected_base_idx + 1) % base_count;
+                    self.base_view_idx = 0;
+                    self.base_kind_override = None;
+                    self.base_row_cursor = 0;
+                    self.refresh_bases_state();
+                }
+            }
+            KeyCode::Char('[') => {
+                if base_count > 0 {
+                    self.selected_base_idx =
+                        (self.selected_base_idx + base_count - 1) % base_count;
+                    self.base_view_idx = 0;
+                    self.base_kind_override = None;
+                    self.base_row_cursor = 0;
+                    self.refresh_bases_state();
+                }
+            }
+            KeyCode::Tab => {
+                if let Some((_, spec)) = &self.active_base_spec {
+                    if !spec.views.is_empty() {
+                        self.base_view_idx = (self.base_view_idx + 1) % spec.views.len();
+                        self.base_kind_override = None;
+                        self.base_row_cursor = 0;
+                        self.refresh_bases_state();
+                    }
+                }
+            }
+            KeyCode::Char('v') => {
+                let current_kind = self
+                    .evaluated_base
+                    .as_ref()
+                    .map(|e| e.kind)
+                    .unwrap_or(BaseViewKind::Table);
+                self.base_kind_override = Some(current_kind.next());
+                self.refresh_bases_state();
+            }
+            KeyCode::Enter => {
+                if let Some(rel) = self
+                    .evaluated_base
+                    .as_ref()
+                    .and_then(|e| e.rows.get(self.base_row_cursor))
+                    .map(|r| r.rel_path.clone())
+                {
+                    self.open_file_and_switch_tab(&rel, true);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some((rel, _)) = &self.active_base_spec {
+                    self.start_builtin_editor(Some(rel.clone()));
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Char('B') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Create New Obsidian .base".to_string(),
+                    prompt: "Path (e.g. Bases/Projects.base):".to_string(),
+                    value: "Bases/New Database.base".to_string(),
+                    action: InputAction::NewBase,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mindmap_tab_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('m') {
+            self.mind_mode = self.mind_mode.next();
+            self.status_msg = format!("Mind Map Mode → {}", self.mind_mode.label());
+            return;
+        }
+
+        match self.mind_mode {
+            MindMapSubMode::HeadingTree => {
+                let len = self.mind_nodes.len();
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if len > 0 {
+                            self.mind_selected_idx = (self.mind_selected_idx + 1) % len;
+                            self.mind_pan = (0, 0);
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        if len > 0 {
+                            self.mind_selected_idx = (self.mind_selected_idx + len - 1) % len;
+                            self.mind_pan = (0, 0);
+                        }
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        // Smart directional navigation: follow parent or leftward child!
+                        if let Some(sel) = self.mind_nodes.get(self.mind_selected_idx).cloned() {
+                            if sel.side == crate::mindmap::tree::MindSide::Left {
+                                if let Some(&first_child) = sel.children_ids.first() {
+                                    if let Some(pos) =
+                                        self.mind_nodes.iter().position(|n| n.id == first_child)
+                                    {
+                                        self.mind_selected_idx = pos;
+                                        self.mind_pan = (0, 0);
+                                        return;
+                                    }
+                                }
+                            } else if sel.side == crate::mindmap::tree::MindSide::Center {
+                                if let Some(pos) = self.mind_nodes.iter().position(|n| {
+                                    n.parent_id == Some(sel.id)
+                                        && n.side == crate::mindmap::tree::MindSide::Left
+                                }) {
+                                    self.mind_selected_idx = pos;
+                                    self.mind_pan = (0, 0);
+                                    return;
+                                }
+                            } else if let Some(pid) = sel.parent_id {
+                                if let Some(pos) = self.mind_nodes.iter().position(|n| n.id == pid)
+                                {
+                                    self.mind_selected_idx = pos;
+                                    self.mind_pan = (0, 0);
+                                    return;
+                                }
+                            }
+                        }
+                        self.mind_pan.0 -= 6;
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        if let Some(sel) = self.mind_nodes.get(self.mind_selected_idx).cloned() {
+                            if sel.side == crate::mindmap::tree::MindSide::Left {
+                                if let Some(pid) = sel.parent_id {
+                                    if let Some(pos) =
+                                        self.mind_nodes.iter().position(|n| n.id == pid)
+                                    {
+                                        self.mind_selected_idx = pos;
+                                        self.mind_pan = (0, 0);
+                                        return;
+                                    }
+                                }
+                            } else if sel.side == crate::mindmap::tree::MindSide::Center {
+                                if let Some(pos) = self.mind_nodes.iter().position(|n| {
+                                    n.parent_id == Some(sel.id)
+                                        && n.side != crate::mindmap::tree::MindSide::Left
+                                }) {
+                                    self.mind_selected_idx = pos;
+                                    self.mind_pan = (0, 0);
+                                    return;
+                                }
+                            } else if let Some(&first_child) = sel.children_ids.first() {
+                                if let Some(pos) =
+                                    self.mind_nodes.iter().position(|n| n.id == first_child)
+                                {
+                                    self.mind_selected_idx = pos;
+                                    self.mind_pan = (0, 0);
+                                    return;
+                                }
+                            }
+                        }
+                        self.mind_pan.0 += 6;
+                    }
+                    KeyCode::Char('H') => self.mind_pan.0 -= 8,
+                    KeyCode::Char('J') => self.mind_pan.1 += 3,
+                    KeyCode::Char('K') => self.mind_pan.1 -= 3,
+                    KeyCode::Char('0') | KeyCode::Char('f') => self.mind_pan = (0, 0),
+                    KeyCode::Char('L') => {
+                        self.mind_layout = self.mind_layout.toggle();
+                        self.mind_pan = (0, 0);
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!("Mind Map Layout → {}", self.mind_layout.label());
+                    }
+                    KeyCode::Char('c') => {
+                        self.mind_compact = !self.mind_compact;
+                        self.mind_pan = (0, 0);
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = if self.mind_compact {
+                            "Mind Map Style → Compact".to_string()
+                        } else {
+                            "Mind Map Style → Boxed".to_string()
+                        };
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(node) = self.mind_nodes.get(self.mind_selected_idx) {
+                            if node.has_children {
+                                let id = node.id;
+                                if !self.mind_collapsed.remove(&id) {
+                                    self.mind_collapsed.insert(id);
+                                }
+                                self.refresh_mindmap_and_graph();
+                            }
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        // Toggle fold-all / expand-all branches!
+                        if !self.mind_collapsed.is_empty() {
+                            self.mind_collapsed.clear();
+                            self.status_msg = "Mind Map: Expanded all branches".to_string();
+                        } else if let Some(rel) = &self.active_file {
+                            if let Some(note) = self.vault.notes.get(rel) {
+                                let tree = build_note_mind_tree(
+                                    note.display_title(),
+                                    &note.raw_content,
+                                    self.mind_include_bullets,
+                                );
+                                let mut ids = Vec::new();
+                                tree.collect_branch_ids(&mut ids);
+                                for id in ids {
+                                    self.mind_collapsed.insert(id);
+                                }
+                                self.status_msg = "Mind Map: Folded all branches".to_string();
+                            }
+                        }
+                        self.mind_pan = (0, 0);
+                        self.refresh_mindmap_and_graph();
+                    }
+                    KeyCode::Char('d') => {
+                        self.mind_include_bullets = !self.mind_include_bullets;
+                        self.mind_pan = (0, 0);
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = if self.mind_include_bullets {
+                            "Mind Map: Showing Headings + Bullets/Tasks".to_string()
+                        } else {
+                            "Mind Map: Showing Headings Only".to_string()
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if let Some(node) = self.mind_nodes.get(self.mind_selected_idx) {
+                            self.note_scroll = node.source_line as u16;
+                            self.tab = ActiveTab::Note;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MindMapSubMode::KnowledgeGraph => {
+                let len = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
+                match key.code {
+                    KeyCode::Tab | KeyCode::Char('j') | KeyCode::Down => {
+                        if len > 0 {
+                            self.graph_selected_idx = (self.graph_selected_idx + 1) % len;
+                        }
+                    }
+                    KeyCode::BackTab | KeyCode::Char('k') | KeyCode::Up => {
+                        if len > 0 {
+                            self.graph_selected_idx =
+                                (self.graph_selected_idx + len - 1) % len;
+                        }
+                    }
+                    KeyCode::Char('g') => {
+                        self.graph_local_mode = !self.graph_local_mode;
+                        self.graph_pan = (0.0, 0.0);
+                        self.graph_zoom = 1.0;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = if self.graph_local_mode {
+                            format!("Graph Scope → Local ({}-hop)", self.graph_hops)
+                        } else {
+                            "Graph Scope → Global Vault".to_string()
+                        };
+                    }
+                    KeyCode::Char('L') => {
+                        self.graph_layout = self.graph_layout.toggle();
+                        self.graph_pan = (0.0, 0.0);
+                        self.graph_zoom = 1.0;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!("Graph Layout → {}", self.graph_layout.label());
+                    }
+                    KeyCode::Char('O') => {
+                        self.graph_show_orphans = !self.graph_show_orphans;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!(
+                            "Graph Orphans → {}",
+                            if self.graph_show_orphans { "Shown" } else { "Hidden" }
+                        );
+                    }
+                    KeyCode::Char('#') => {
+                        self.graph_show_tags = !self.graph_show_tags;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!(
+                            "Graph #Tag Nodes → {}",
+                            if self.graph_show_tags { "On" } else { "Off" }
+                        );
+                    }
+                    KeyCode::Char(']') => {
+                        self.graph_hops = (self.graph_hops + 1).min(4);
+                        self.graph_local_mode = true;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!("Local Graph Depth → {} hops", self.graph_hops);
+                    }
+                    KeyCode::Char('[') => {
+                        self.graph_hops = self.graph_hops.saturating_sub(1).max(1);
+                        self.graph_local_mode = true;
+                        self.refresh_mindmap_and_graph();
+                        self.status_msg = format!("Local Graph Depth → {} hop(s)", self.graph_hops);
+                    }
+                    KeyCode::Char('f') => {
+                        self.graph_filtering = true;
+                        self.status_msg =
+                            "Filter graph (text, #tag, or path:folder) — Enter apply, Esc clear"
+                                .to_string();
+                    }
+                    KeyCode::Esc => {
+                        if !self.graph_filter.is_empty() {
+                            self.graph_filter.clear();
+                            self.refresh_mindmap_and_graph();
+                            self.status_msg = "Cleared graph filter.".to_string();
+                        }
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.graph_zoom = (self.graph_zoom * 1.2).min(4.0);
+                    }
+                    KeyCode::Char('-') => {
+                        self.graph_zoom = (self.graph_zoom / 1.2).max(0.25);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => self.graph_pan.0 -= 15.0 / self.graph_zoom,
+                    KeyCode::Right | KeyCode::Char('l') => self.graph_pan.0 += 15.0 / self.graph_zoom,
+                    KeyCode::Char('w') => self.graph_pan.1 += 12.0 / self.graph_zoom,
+                    KeyCode::Char('s') => self.graph_pan.1 -= 12.0 / self.graph_zoom,
+                    KeyCode::Char('0') => {
+                        self.graph_pan = (0.0, 0.0);
+                        self.graph_zoom = 1.0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(node) = self
+                            .graph
+                            .as_ref()
+                            .and_then(|g| g.nodes.get(self.graph_selected_idx))
+                            .cloned()
+                        {
+                            if !node.is_tag_node {
+                                self.load_file(&node.rel_path, true);
+                                self.graph_pan = (0.0, 0.0);
+                                self.graph_zoom = 1.0;
+                                self.status_msg = format!("Centered graph on '{}'", node.label);
+                            }
+                        }
+                    }
+                    KeyCode::Char('o') => {
+                        if let Some(node) = self
+                            .graph
+                            .as_ref()
+                            .and_then(|g| g.nodes.get(self.graph_selected_idx))
+                            .cloned()
+                        {
+                            if !node.is_tag_node {
+                                self.open_file_and_switch_tab(&node.rel_path, true);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MindMapSubMode::CanvasBoard => {
+                let canvas_count = self.vault.canvas_files().len();
+                let node_count = self
+                    .active_canvas
+                    .as_ref()
+                    .map(|(_, d)| d.nodes.len())
+                    .unwrap_or(0);
+                match key.code {
+                    KeyCode::Tab | KeyCode::Char('j') | KeyCode::Down => {
+                        if node_count > 0 {
+                            self.canvas_selected_node =
+                                (self.canvas_selected_node + 1) % node_count;
+                        }
+                    }
+                    KeyCode::BackTab | KeyCode::Char('k') | KeyCode::Up => {
+                        if node_count > 0 {
+                            self.canvas_selected_node =
+                                (self.canvas_selected_node + node_count - 1) % node_count;
+                        }
+                    }
+                    KeyCode::Char(']') => {
+                        if canvas_count > 0 {
+                            self.selected_canvas_idx =
+                                (self.selected_canvas_idx + 1) % canvas_count;
+                            self.canvas_pan = (0.0, 0.0);
+                            self.canvas_zoom = 1.0;
+                            self.refresh_canvas_state();
+                        }
+                    }
+                    KeyCode::Char('[') => {
+                        if canvas_count > 0 {
+                            self.selected_canvas_idx =
+                                (self.selected_canvas_idx + canvas_count - 1) % canvas_count;
+                            self.canvas_pan = (0.0, 0.0);
+                            self.canvas_zoom = 1.0;
+                            self.refresh_canvas_state();
+                        }
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        self.canvas_pan.0 -= 60.0 / self.canvas_zoom;
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        self.canvas_pan.0 += 60.0 / self.canvas_zoom;
+                    }
+                    KeyCode::Char('w') => self.canvas_pan.1 -= 45.0 / self.canvas_zoom,
+                    KeyCode::Char('s') => self.canvas_pan.1 += 45.0 / self.canvas_zoom,
+                    KeyCode::Char('0') | KeyCode::Char('f') => {
+                        self.canvas_pan = (0.0, 0.0);
+                        self.canvas_zoom = 1.0;
+                    }
+                    KeyCode::Char('H') => self.nudge_canvas_node(-40, 0),
+                    KeyCode::Char('L') => self.nudge_canvas_node(40, 0),
+                    KeyCode::Char('K') => self.nudge_canvas_node(0, -30),
+                    KeyCode::Char('J') => self.nudge_canvas_node(0, 30),
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        self.canvas_zoom = (self.canvas_zoom * 1.2).min(3.5);
+                    }
+                    KeyCode::Char('-') => {
+                        self.canvas_zoom = (self.canvas_zoom / 1.2).max(0.2);
+                    }
+                    KeyCode::Char('a') => {
+                        self.modal = ModalOverlay::InputDialog {
+                            title: "Add Text Card to .canvas".to_string(),
+                            prompt: "Card title / Markdown text:".to_string(),
+                            value: String::new(),
+                            action: InputAction::AddCanvasNode,
+                        };
+                    }
+                    KeyCode::Char('A') => {
+                        let default_file = self.active_file.clone().unwrap_or_default();
+                        self.modal = ModalOverlay::InputDialog {
+                            title: "Add Vault Note Card to .canvas".to_string(),
+                            prompt: "Vault note path (e.g. Welcome to Orbit KB.md):".to_string(),
+                            value: default_file,
+                            action: InputAction::AddCanvasFileNode,
+                        };
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some((_, doc)) = &self.active_canvas {
+                            if let Some(node) = doc.nodes.get(self.canvas_selected_node) {
+                                let cur_text = node
+                                    .text
+                                    .clone()
+                                    .or_else(|| node.label.clone())
+                                    .unwrap_or_default();
+                                self.modal = ModalOverlay::InputDialog {
+                                    title: "Edit Canvas Card Text".to_string(),
+                                    prompt: "Card content (use \\n for new lines):".to_string(),
+                                    value: cur_text.replace('\n', "\\n"),
+                                    action: InputAction::EditCanvasNode(self.canvas_selected_node),
+                                };
+                            }
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some((rel, doc)) = &mut self.active_canvas {
+                            if doc.delete_node(self.canvas_selected_node) {
+                                if self.canvas_selected_node >= doc.nodes.len()
+                                    && !doc.nodes.is_empty()
+                                {
+                                    self.canvas_selected_node = doc.nodes.len() - 1;
+                                }
+                                self.canvas_link_source = None;
+                                if let Ok(json) = doc.to_pretty_json() {
+                                    let _ = self.vault.save_text_file(rel, &json);
+                                    self.status_msg = "Deleted card & saved .canvas.".to_string();
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(src) = self.canvas_link_source.take() {
+                            if let Some((rel, doc)) = &mut self.active_canvas {
+                                doc.add_edge(src, self.canvas_selected_node, None);
+                                if let Ok(json) = doc.to_pretty_json() {
+                                    let _ = self.vault.save_text_file(rel, &json);
+                                    self.status_msg = "Connected canvas cards & saved.".to_string();
+                                }
+                            }
+                        } else if node_count > 0 {
+                            self.canvas_link_source = Some(self.canvas_selected_node);
+                            self.status_msg =
+                                "Select target card and press [c] again to connect edge."
+                                    .to_string();
+                        }
+                    }
+                    KeyCode::Char('N') => {
+                        self.modal = ModalOverlay::InputDialog {
+                            title: "Create New Obsidian .canvas".to_string(),
+                            prompt: "Path (e.g. Canvases/Ideas.canvas):".to_string(),
+                            value: "Canvases/New Canvas.canvas".to_string(),
+                            action: InputAction::NewCanvas,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        let file_target = self
+                            .active_canvas
+                            .as_ref()
+                            .and_then(|(_, d)| d.nodes.get(self.canvas_selected_node))
+                            .and_then(|n| n.file.clone());
+                        if let Some(f) = file_target {
+                            if let Some(resolved) = self.vault.resolve_link_target(&f) {
+                                self.open_file_and_switch_tab(&resolved, true);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn nudge_canvas_node(&mut self, dx: i64, dy: i64) {
+        if let Some((rel, doc)) = &mut self.active_canvas {
+            if let Some(node) = doc.nodes.get_mut(self.canvas_selected_node) {
+                node.x += dx;
+                node.y += dy;
+                if let Ok(json) = doc.to_pretty_json() {
+                    let rel_clone = rel.clone();
+                    let _ = std::fs::write(self.vault.root.join(rel_clone), json);
+                }
+            }
+        }
+    }
+
+    fn handle_transfers_tab_key(&mut self, key: KeyEvent) {
+        // Optional SSH & Remote toggles work whether enabled or disabled!
+        match key.code {
+            KeyCode::Char('E') => {
+                self.toggle_remote_server();
+                return;
+            }
+            KeyCode::Char('O') => {
+                self.config.server.osc52_clipboard = !self.config.server.osc52_clipboard;
+                let _ = self.config.save_to_vault(&self.vault.root);
+                self.status_msg = format!(
+                    "OSC 52 SSH Clipboard → {}",
+                    if self.config.server.osc52_clipboard {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
+                return;
+            }
+            KeyCode::Char('B') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Set Remote Server Bind Address".to_string(),
+                    prompt: "Bind address (default 127.0.0.1:7878):".to_string(),
+                    value: self.config.server.bind_addr.clone(),
+                    action: InputAction::SetBindAddr,
+                };
+                return;
+            }
+            KeyCode::Char('H') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Set SSH Host Hint (Optional)".to_string(),
+                    prompt: "SSH hostname (e.g. ssh-kb.yourdomain.com):".to_string(),
+                    value: self.config.server.ssh_host_hint.clone().unwrap_or_default(),
+                    action: InputAction::SetSshHost,
+                };
+                return;
+            }
+            KeyCode::Char('U') => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Set Cloudflare Tunnel Public Base URL".to_string(),
+                    prompt: "Public URL (e.g. https://kb.yourdomain.com):".to_string(),
+                    value: self.config.server.public_url.clone().unwrap_or_default(),
+                    action: InputAction::SetPublicUrl,
+                };
+                return;
+            }
+            KeyCode::Char('u') => {
+                self.open_fetch_url_dialog();
+                return;
+            }
+            _ => {}
+        }
+
+        if !self.config.server.enabled {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                self.toggle_remote_server();
+            }
+            return;
+        }
+
+        let files_len = self.vault.files.len();
+        let shares = self.transfer_reg.list_active_shares();
+        let shares_len = shares.len();
+
+        match key.code {
+            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
+                self.transfer_focus_shares = !self.transfer_focus_shares;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.transfer_focus_shares {
+                    if shares_len > 0 {
+                        self.transfer_share_cursor =
+                            (self.transfer_share_cursor + 1).min(shares_len - 1);
+                    }
+                } else if files_len > 0 {
+                    self.transfer_file_cursor =
+                        (self.transfer_file_cursor + 1).min(files_len - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.transfer_focus_shares {
+                    self.transfer_share_cursor = self.transfer_share_cursor.saturating_sub(1);
+                } else {
+                    self.transfer_file_cursor = self.transfer_file_cursor.saturating_sub(1);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Enter if !self.transfer_focus_shares => {
+                if let Some(vf) = self.vault.files.get(self.transfer_file_cursor).cloned() {
+                    self.share_file_or_dir(&vf.rel_path, false);
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Enter if self.transfer_focus_shares => {
+                if let Some(s) = shares.get(self.transfer_share_cursor) {
+                    let addr = self.transfer_reg.actual_addr();
+                    let base = self.config.effective_base_url(addr.as_deref());
+                    let url = self.transfer_reg.share_url(&base, s);
+                    let ok = copy_to_osc52_clipboard(&url).is_ok();
+                    self.status_msg = if ok {
+                        format!("Copied via OSC 52: {}", url)
+                    } else {
+                        url
+                    };
+                }
+            }
+            KeyCode::Char('x') if self.transfer_focus_shares => {
+                if let Some(s) = shares.get(self.transfer_share_cursor) {
+                    self.transfer_reg.revoke_token(&s.token);
+                    self.status_msg = format!("Revoked download token for {}", s.rel_path);
+                }
+            }
+            KeyCode::Char('Z') => {
+                self.share_file_or_dir(".", true);
+            }
+            KeyCode::Char('P') => {
+                let addr = self.transfer_reg.actual_addr();
+                let base = self.config.effective_base_url(addr.as_deref());
+                let portal = self.transfer_reg.portal_url(&base);
+                let _ = copy_to_osc52_clipboard(&portal);
+                self.status_msg = format!("Copied Web Portal URL (OSC 52): {}", portal);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_settings_tab_key(&mut self, key: KeyEvent) {
+        const TOTAL_SETTINGS: usize = 10;
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.settings_cursor = (self.settings_cursor + 1) % TOTAL_SETTINGS;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.settings_cursor =
+                    (self.settings_cursor + TOTAL_SETTINGS - 1) % TOTAL_SETTINGS;
+            }
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                self.adjust_setting(true);
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.adjust_setting(false);
+            }
+            KeyCode::Char('s') => {
+                let _ = self.config.record_vault_selection(&self.vault.root);
+                match self.config.save_to_vault(&self.vault.root) {
+                    Ok(p) => self.status_msg = format!("✓ Saved settings to {}", p.display()),
+                    Err(e) => self.status_msg = format!("Config save error: {}", e),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn adjust_setting(&mut self, forward: bool) {
+        match self.settings_cursor {
+            0 => {
+                self.open_vault_picker(false);
+            }
+            1 => {
+                let next = if forward {
+                    Theme::next_name(self.theme.name)
+                } else {
+                    Theme::prev_name(self.theme.name)
+                };
+                self.config.theme = next.to_string();
+                self.theme = Theme::by_name(next);
+            }
+            2 => {
+                self.config.border_style = self.config.border_style.next();
+            }
+            3 => {
+                self.config.icon_set = self.config.icon_set.next();
+            }
+            4 => {
+                self.config.compact_mode = !self.config.compact_mode;
+            }
+            5 => {
+                self.config.vim_mode = !self.config.vim_mode;
+            }
+            6 => {
+                self.config.auto_format_tables_on_save = !self.config.auto_format_tables_on_save;
+            }
+            7 => {
+                self.config.show_backlinks_panel = !self.config.show_backlinks_panel;
+            }
+            8 => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Daily Notes Folder".to_string(),
+                    prompt: "Folder inside vault for daily notes:".to_string(),
+                    value: self.config.daily_notes_folder.clone(),
+                    action: InputAction::SetDailyFolder,
+                };
+            }
+            9 => {
+                self.modal = ModalOverlay::InputDialog {
+                    title: "Attachments Folder".to_string(),
+                    prompt: "Folder inside vault for fetched/uploaded attachments:".to_string(),
+                    value: self.config.attachments_folder.clone(),
+                    action: InputAction::SetAttachmentsFolder,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn open_new_note_dialog(&mut self) {
+        let prefix = self
+            .active_file
+            .as_ref()
+            .and_then(|r| r.rsplit_once('/'))
+            .map(|(f, _)| format!("{}/", f))
+            .unwrap_or_default();
+        self.modal = ModalOverlay::InputDialog {
+            title: "Create New Markdown Note".to_string(),
+            prompt: "Note path (e.g. Projects/Architecture.md):".to_string(),
+            value: format!("{}Untitled.md", prefix),
+            action: InputAction::NewNote,
+        };
+    }
+
+    fn open_fetch_url_dialog(&mut self) {
+        self.modal = ModalOverlay::InputDialog {
+            title: "Fetch External URL / Attachment into Vault".to_string(),
+            prompt: format!(
+                "Enter https:// URL (saves into '{}/' or clips HTML to .md):",
+                self.config.attachments_folder
+            ),
+            value: String::new(),
+            action: InputAction::FetchUrl,
+        };
+    }
+
+    fn open_property_editor(&mut self) {
+        let Some(rel) = &self.active_file else {
+            return;
+        };
+        let Some(note) = self.vault.notes.get(rel) else {
+            return;
+        };
+        let mut entries: Vec<(String, String)> = Vec::new();
+        if let Some(fm) = &note.frontmatter {
+            if let Some(map) = fm.as_mapping() {
+                for (k, v) in map {
+                    entries.push((k.clone(), v.to_display_string()));
+                }
+            }
+        }
+        if entries.is_empty() {
+            entries.push(("title".to_string(), note.stem.clone()));
+            entries.push(("tags".to_string(), String::new()));
+            entries.push(("status".to_string(), "active".to_string()));
+        }
+        self.modal = ModalOverlay::PropertyEditor {
+            entries,
+            selected: 0,
+            editing_key: false,
+            editing_active: false,
+        };
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let current_modal = std::mem::replace(&mut self.modal, ModalOverlay::None);
+        match current_modal {
+            ModalOverlay::None => {}
+            ModalOverlay::Help => {
+                if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
+                    self.modal = ModalOverlay::Help;
+                }
+            }
+            ModalOverlay::SharePopup {
+                entry,
+                direct_url,
+                portal_url,
+                mut copied_osc52,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                KeyCode::Char('c') => {
+                    copied_osc52 = copy_to_osc52_clipboard(&direct_url).is_ok();
+                    self.modal = ModalOverlay::SharePopup {
+                        entry,
+                        direct_url,
+                        portal_url,
+                        copied_osc52,
+                    };
+                }
+                KeyCode::Char('p') => {
+                    let _ = copy_to_osc52_clipboard(&portal_url);
+                    self.status_msg = format!("Copied Portal URL: {}", portal_url);
+                }
+                _ => {
+                    self.modal = ModalOverlay::SharePopup {
+                        entry,
+                        direct_url,
+                        portal_url,
+                        copied_osc52,
+                    };
+                }
+            },
+            ModalOverlay::FuzzySearch {
+                mut query,
+                mut selected,
+                mut results,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Down => {
+                    if !results.is_empty() {
+                        selected = (selected + 1) % results.len();
+                    }
+                    self.modal = ModalOverlay::FuzzySearch {
+                        query,
+                        selected,
+                        results,
+                    };
+                }
+                KeyCode::Up => {
+                    if !results.is_empty() {
+                        selected = (selected + results.len() - 1) % results.len();
+                    }
+                    self.modal = ModalOverlay::FuzzySearch {
+                        query,
+                        selected,
+                        results,
+                    };
+                }
+                KeyCode::Enter => {
+                    if let Some(hit) = results.get(selected) {
+                        let rel = hit.rel_path.clone();
+                        let line = hit.line;
+                        self.open_file_and_switch_tab(&rel, true);
+                        if let Some(l) = line {
+                            self.note_scroll = l as u16;
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    results = self.compute_fuzzy_results(&query);
+                    selected = 0;
+                    self.modal = ModalOverlay::FuzzySearch {
+                        query,
+                        selected,
+                        results,
+                    };
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    results = self.compute_fuzzy_results(&query);
+                    selected = 0;
+                    self.modal = ModalOverlay::FuzzySearch {
+                        query,
+                        selected,
+                        results,
+                    };
+                }
+                _ => {
+                    self.modal = ModalOverlay::FuzzySearch {
+                        query,
+                        selected,
+                        results,
+                    };
+                }
+            },
+            ModalOverlay::CommandPrompt { mut input } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    self.execute_colon_command(input.trim());
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.modal = ModalOverlay::CommandPrompt { input };
+                }
+                KeyCode::Char(c) => {
+                    input.push(c);
+                    self.modal = ModalOverlay::CommandPrompt { input };
+                }
+                _ => {
+                    self.modal = ModalOverlay::CommandPrompt { input };
+                }
+            },
+            ModalOverlay::InputDialog {
+                title,
+                prompt,
+                mut value,
+                action,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    self.complete_input_action(action, value.trim());
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    self.modal = ModalOverlay::InputDialog {
+                        title,
+                        prompt,
+                        value,
+                        action,
+                    };
+                }
+                KeyCode::Char(c) => {
+                    value.push(c);
+                    self.modal = ModalOverlay::InputDialog {
+                        title,
+                        prompt,
+                        value,
+                        action,
+                    };
+                }
+                _ => {
+                    self.modal = ModalOverlay::InputDialog {
+                        title,
+                        prompt,
+                        value,
+                        action,
+                    };
+                }
+            },
+            ModalOverlay::PropertyEditor {
+                mut entries,
+                mut selected,
+                mut editing_key,
+                mut editing_active,
+            } => {
+                if editing_active {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => {
+                            editing_active = false;
+                        }
+                        KeyCode::Tab => {
+                            editing_key = !editing_key;
+                        }
+                        KeyCode::Backspace => {
+                            if let Some((k, v)) = entries.get_mut(selected) {
+                                if editing_key {
+                                    k.pop();
+                                } else {
+                                    v.pop();
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            if let Some((k, v)) = entries.get_mut(selected) {
+                                if editing_key {
+                                    k.push(c);
+                                } else {
+                                    v.push(c);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.modal = ModalOverlay::PropertyEditor {
+                        entries,
+                        selected,
+                        editing_key,
+                        editing_active,
+                    };
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.save_property_editor(&entries);
+                        }
+                        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            self.save_property_editor(&entries);
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            if !entries.is_empty() {
+                                selected = (selected + 1) % entries.len();
+                            }
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            if !entries.is_empty() {
+                                selected = (selected + entries.len() - 1) % entries.len();
+                            }
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                        KeyCode::Enter | KeyCode::Char('e') => {
+                            editing_active = true;
+                            editing_key = false;
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                        KeyCode::Char('a') => {
+                            entries.push(("property".to_string(), "value".to_string()));
+                            selected = entries.len() - 1;
+                            editing_active = true;
+                            editing_key = true;
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                        KeyCode::Char('x') => {
+                            if !entries.is_empty() {
+                                entries.remove(selected);
+                                if selected >= entries.len() && !entries.is_empty() {
+                                    selected = entries.len() - 1;
+                                }
+                            }
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                        _ => {
+                            self.modal = ModalOverlay::PropertyEditor {
+                                entries,
+                                selected,
+                                editing_key,
+                                editing_active,
+                            };
+                        }
+                    }
+                }
+            }
+            ModalOverlay::VaultPicker {
+                detected,
+                mut selected,
+                mut custom_path,
+                mut typing_path,
+                is_first_run,
+            } => {
+                if typing_path {
+                    match key.code {
+                        KeyCode::Esc => {
+                            if !detected.is_empty() {
+                                typing_path = false;
+                                self.modal = ModalOverlay::VaultPicker {
+                                    detected,
+                                    selected,
+                                    custom_path,
+                                    typing_path,
+                                    is_first_run,
+                                };
+                            }
+                        }
+                        KeyCode::Tab => {
+                            if !detected.is_empty() {
+                                typing_path = false;
+                            }
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        KeyCode::Enter => {
+                            let trimmed = custom_path.trim();
+                            if !trimmed.is_empty() {
+                                let target = expand_tilde(trimmed);
+                                self.switch_vault(target, true);
+                            } else {
+                                self.modal = ModalOverlay::VaultPicker {
+                                    detected,
+                                    selected,
+                                    custom_path,
+                                    typing_path,
+                                    is_first_run,
+                                };
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            custom_path.pop();
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        KeyCode::Char(c) => {
+                            custom_path.push(c);
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        _ => {
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            if !detected.is_empty() {
+                                selected = (selected + 1) % detected.len();
+                            }
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            if !detected.is_empty() {
+                                selected = (selected + detected.len() - 1) % detected.len();
+                            }
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        KeyCode::Tab | KeyCode::Char('p') => {
+                            typing_path = true;
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                        KeyCode::Char('s') => {
+                            let target = dirs::home_dir()
+                                .unwrap_or_else(|| PathBuf::from("."))
+                                .join("Orbit-Vault");
+                            let _ = seed_sample_vault(&target);
+                            self.switch_vault(target, true);
+                        }
+                        KeyCode::Enter => {
+                            if let Some(choice) = detected.get(selected) {
+                                self.switch_vault(choice.path.clone(), true);
+                            } else {
+                                typing_path = true;
+                                self.modal = ModalOverlay::VaultPicker {
+                                    detected,
+                                    selected,
+                                    custom_path,
+                                    typing_path,
+                                    is_first_run,
+                                };
+                            }
+                        }
+                        _ => {
+                            self.modal = ModalOverlay::VaultPicker {
+                                detected,
+                                selected,
+                                custom_path,
+                                typing_path,
+                                is_first_run,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_property_editor(&mut self, entries: &[(String, String)]) {
+        let Some(rel) = self.active_file.clone() else {
+            return;
+        };
+        let Some(note) = self.vault.notes.get(&rel) else {
+            return;
+        };
+        let mut yaml_entries = Vec::new();
+        for (k, v) in entries {
+            let kt = k.trim();
+            if kt.is_empty() {
+                continue;
+            }
+            let vt = v.trim();
+            let parsed_val = if kt == "tags" || kt == "aliases" || vt.contains(',') {
+                let list: Vec<YamlValue> = vt
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| YamlValue::String(s.to_string()))
+                    .collect();
+                YamlValue::Sequence(list)
+            } else if vt == "true" {
+                YamlValue::Bool(true)
+            } else if vt == "false" {
+                YamlValue::Bool(false)
+            } else if let Ok(n) = vt.parse::<f64>() {
+                YamlValue::Number(n)
+            } else {
+                YamlValue::String(vt.to_string())
+            };
+            yaml_entries.push((kt.to_string(), parsed_val));
+        }
+
+        let fm = YamlValue::Mapping(yaml_entries);
+        let updated_md = replace_frontmatter(&note.raw_content, &fm);
+        if self.vault.save_text_file(&rel, &updated_md).is_ok() {
+            self.load_file(&rel, false);
+            self.refresh_bases_state();
+            self.status_msg = format!("✓ Updated YAML frontmatter on {}", rel);
+        }
+    }
+
+    fn complete_input_action(&mut self, action: InputAction, val: &str) {
+        if val.is_empty()
+            && !matches!(action, InputAction::SetPublicUrl | InputAction::SetSshHost)
+        {
+            return;
+        }
+        match action {
+            InputAction::NewNote => {
+                let path = if val.ends_with(".md") {
+                    val.to_string()
+                } else {
+                    format!("{}.md", val)
+                };
+                let stem = std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Note");
+                let today = chrono::Local::now().format("%Y-%m-%d");
+                let tpl = format!(
+                    "---\ntitle: \"{}\"\ncreated: {}\ntags: []\nstatus: active\n---\n\n# {}\n\n",
+                    stem, today, stem
+                );
+                match self.vault.create_file(&path, &tpl) {
+                    Ok(rel) => {
+                        self.open_file_and_switch_tab(&rel, true);
+                        self.start_builtin_editor(Some(rel));
+                    }
+                    Err(e) => self.status_msg = format!("Create error: {}", e),
+                }
+            }
+            InputAction::NewBase => {
+                let path = if val.ends_with(".base") {
+                    val.to_string()
+                } else {
+                    format!("{}.base", val)
+                };
+                let tpl = r#"filters:
+  and:
+    - 'file.ext == "md"'
+
+views:
+  - type: table
+    name: "All Notes"
+    order:
+      - file.name
+      - status
+      - tags
+      - file.mtime
+  - type: kanban
+    name: "Status Board"
+    groupBy:
+      property: status
+      direction: ASC
+    order:
+      - file.name
+      - tags
+"#;
+                match self.vault.create_file(&path, tpl) {
+                    Ok(rel) => {
+                        self.refresh_bases_state();
+                        self.open_file_and_switch_tab(&rel, true);
+                        self.status_msg = format!("Created Base '{}'", rel);
+                    }
+                    Err(e) => self.status_msg = format!("Error: {}", e),
+                }
+            }
+            InputAction::NewCanvas => {
+                let path = if val.ends_with(".canvas") {
+                    val.to_string()
+                } else {
+                    format!("{}.canvas", val)
+                };
+                let mut doc = CanvasDoc::default();
+                doc.add_text_node("# Central Idea\nAdd cards with [a] & link with [c]".to_string(), 0, 0);
+                let json = doc.to_pretty_json().unwrap_or_default();
+                match self.vault.create_file(&path, &json) {
+                    Ok(rel) => {
+                        self.refresh_canvas_state();
+                        self.open_file_and_switch_tab(&rel, true);
+                        self.status_msg = format!("Created Canvas '{}'", rel);
+                    }
+                    Err(e) => self.status_msg = format!("Error: {}", e),
+                }
+            }
+            InputAction::RenameFile(old_rel) => match self.vault.rename_file(&old_rel, val) {
+                Ok((new_rel, updated_links)) => {
+                    self.load_file(&new_rel, false);
+                    self.status_msg = format!(
+                        "✓ Renamed to '{}' (updated {} [[wikilink{}]] across vault)",
+                        new_rel,
+                        updated_links,
+                        if updated_links == 1 { "" } else { "s" }
+                    );
+                }
+                Err(e) => self.status_msg = format!("Rename failed: {}", e),
+            },
+            InputAction::FetchUrl => {
+                self.status_msg = format!("⇩ Fetching {} into vault...", val);
+                spawn_url_fetch(
+                    val.to_string(),
+                    self.vault.root.clone(),
+                    self.config.attachments_folder.clone(),
+                    self.transfer_reg.event_tx.clone(),
+                );
+            }
+            InputAction::SetPublicUrl => {
+                if val.is_empty() {
+                    self.config.server.public_url = None;
+                    self.status_msg = "Cleared public URL; using local bind address.".to_string();
+                } else {
+                    let clean = val.trim_end_matches('/').to_string();
+                    self.config.server.public_url = Some(clean.clone());
+                    self.status_msg = format!("Cloudflare Tunnel public URL → {}", clean);
+                }
+                let _ = self.config.save_to_vault(&self.vault.root);
+            }
+            InputAction::SetBindAddr => {
+                self.config.server.bind_addr = val.to_string();
+                let _ = self.config.save_to_vault(&self.vault.root);
+                if self.config.server.enabled {
+                    spawn_transfer_server(
+                        self.transfer_reg.clone(),
+                        self.config.server.bind_addr.clone(),
+                    );
+                }
+                self.status_msg = format!("Remote bind address → {}", val);
+            }
+            InputAction::SetSshHost => {
+                if val.is_empty() {
+                    self.config.server.ssh_host_hint = None;
+                    self.status_msg = "Cleared SSH host hint.".to_string();
+                } else {
+                    self.config.server.ssh_host_hint = Some(val.to_string());
+                    self.status_msg = format!("SSH host hint → {}", val);
+                }
+                let _ = self.config.save_to_vault(&self.vault.root);
+            }
+            InputAction::SetDailyFolder => {
+                self.config.daily_notes_folder = val.trim_matches('/').to_string();
+                let _ = self.config.save_to_vault(&self.vault.root);
+                self.status_msg = format!("Daily notes folder → {}", self.config.daily_notes_folder);
+            }
+            InputAction::SetAttachmentsFolder => {
+                self.config.attachments_folder = val.trim_matches('/').to_string();
+                let _ = self.config.save_to_vault(&self.vault.root);
+                self.status_msg = format!("Attachments folder → {}", self.config.attachments_folder);
+            }
+            InputAction::AddCanvasNode => {
+                if let Some((rel, doc)) = &mut self.active_canvas {
+                    let (base_x, base_y) = doc
+                        .nodes
+                        .get(self.canvas_selected_node)
+                        .map(|n| (n.x + n.width + 60, n.y))
+                        .unwrap_or((0, 0));
+                    let text = val.replace("\\n", "\n");
+                    let idx = doc.add_text_node(text, base_x, base_y);
+                    self.canvas_selected_node = idx;
+                    if let Ok(json) = doc.to_pretty_json() {
+                        let _ = self.vault.save_text_file(rel, &json);
+                        self.status_msg = "Added text card to .canvas".to_string();
+                    }
+                }
+            }
+            InputAction::AddCanvasFileNode => {
+                if let Some((rel, doc)) = &mut self.active_canvas {
+                    let resolved = self
+                        .vault
+                        .resolve_link_target(val)
+                        .unwrap_or_else(|| val.to_string());
+                    let (base_x, base_y) = doc
+                        .nodes
+                        .get(self.canvas_selected_node)
+                        .map(|n| (n.x + n.width + 60, n.y))
+                        .unwrap_or((0, 0));
+                    let idx = doc.add_file_node(resolved, base_x, base_y);
+                    self.canvas_selected_node = idx;
+                    if let Ok(json) = doc.to_pretty_json() {
+                        let _ = self.vault.save_text_file(rel, &json);
+                        self.status_msg = "Added file card to .canvas".to_string();
+                    }
+                }
+            }
+            InputAction::EditCanvasNode(idx) => {
+                if let Some((rel, doc)) = &mut self.active_canvas {
+                    if let Some(node) = doc.nodes.get_mut(idx) {
+                        let updated = val.replace("\\n", "\n");
+                        if node.node_type == "group" {
+                            node.label = Some(updated);
+                        } else {
+                            node.text = Some(updated);
+                        }
+                        if let Ok(json) = doc.to_pretty_json() {
+                            let _ = self.vault.save_text_file(rel, &json);
+                            self.status_msg = "Updated card text & saved .canvas".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn execute_colon_command(&mut self, raw_cmd: &str) {
+        let cmd = raw_cmd.trim_start_matches(':').trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let (verb, arg) = cmd
+            .split_once(' ')
+            .map(|(v, a)| (v.trim(), a.trim()))
+            .unwrap_or((cmd, ""));
+
+        match verb {
+            "q" | "quit" => self.should_quit = true,
+            "w" | "write" => {
+                let _ = self.save_active_editor();
+            }
+            "wq" | "x" => {
+                let _ = self.save_active_editor();
+                self.should_quit = true;
+            }
+            "e!" | "ext" => {
+                if let Some(rel) = self.active_file.clone() {
+                    let row = self.editor.as_ref().map(|e| e.cursor_row + 1).unwrap_or(1);
+                    if self.editor.is_some() {
+                        let _ = self.save_active_editor();
+                        self.editor = None;
+                    }
+                    self.pending_external_editor = Some((self.vault.root.join(rel), row));
+                }
+            }
+            "e" | "edit" => {
+                if arg.is_empty() {
+                    self.start_builtin_editor(None);
+                } else {
+                    self.complete_input_action(InputAction::NewNote, arg);
+                }
+            }
+            "new" => {
+                if arg.is_empty() {
+                    self.open_new_note_dialog();
+                } else {
+                    self.complete_input_action(InputAction::NewNote, arg);
+                }
+            }
+            "daily" => {
+                if let Ok(rel) = self
+                    .vault
+                    .open_or_create_daily_note(&self.config.daily_notes_folder)
+                {
+                    self.open_file_and_switch_tab(&rel, true);
+                }
+            }
+            "fmt" | "format-tables" => {
+                if self.editor.is_some() {
+                    if let Some(ed) = &mut self.editor {
+                        let c = ed.format_tables_in_buffer();
+                        self.status_msg = format!("✦ Formatted {} table(s) in editor", c);
+                    }
+                } else {
+                    self.format_tables_in_active_note();
+                }
+            }
+            "fmt-all" | "format-all-tables" => {
+                let mut files_touched = 0usize;
+                let mut tables_total = 0usize;
+                let all_notes: Vec<(String, String)> = self
+                    .vault
+                    .notes
+                    .iter()
+                    .map(|(k, n)| (k.clone(), n.raw_content.clone()))
+                    .collect();
+                for (rel, content) in all_notes {
+                    let (formatted, c) = format_markdown_tables(&content);
+                    if c > 0 && formatted != content {
+                        let _ = std::fs::write(self.vault.root.join(&rel), formatted);
+                        files_touched += 1;
+                        tables_total += c;
+                    }
+                }
+                let _ = self.vault.rescan();
+                if let Some(cur) = self.active_file.clone() {
+                    self.load_file(&cur, false);
+                }
+                self.status_msg = format!(
+                    "✦ Formatted {} table(s) across {} note(s) in vault!",
+                    tables_total, files_touched
+                );
+            }
+            "theme" => {
+                if arg.is_empty() {
+                    let next = Theme::next_name(self.theme.name);
+                    self.config.theme = next.to_string();
+                    self.theme = Theme::by_name(next);
+                } else {
+                    let chosen = Theme::by_name(arg);
+                    self.config.theme = chosen.name.to_string();
+                    self.theme = chosen;
+                }
+                self.status_msg = format!("Theme → {}", self.theme.name);
+            }
+            "fetch" | "dl-url" => {
+                if arg.is_empty() {
+                    self.open_fetch_url_dialog();
+                } else {
+                    self.complete_input_action(InputAction::FetchUrl, arg);
+                }
+            }
+            "share" | "dl" => {
+                if let Some(rel) = self.active_file.clone() {
+                    self.share_file_or_dir(&rel, false);
+                }
+            }
+            "zip" | "export-zip" => {
+                self.share_file_or_dir(".", true);
+            }
+            "vault" | "open-vault" => {
+                if arg.is_empty() {
+                    self.open_vault_picker(false);
+                } else {
+                    let p = expand_tilde(arg);
+                    self.switch_vault(p, true);
+                }
+            }
+            "remote" | "ssh" => {
+                if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("enable") {
+                    if !self.config.server.enabled {
+                        self.toggle_remote_server();
+                    }
+                    self.tab = ActiveTab::Transfers;
+                } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("disable") {
+                    if self.config.server.enabled {
+                        self.toggle_remote_server();
+                    }
+                } else {
+                    self.tab = ActiveTab::Transfers;
+                }
+            }
+            "tunnel" | "tunnel-url" => {
+                self.complete_input_action(InputAction::SetPublicUrl, arg);
+            }
+            _ => {
+                self.status_msg = format!("Unknown command ':{}' — press ? for help", cmd);
+            }
+        }
+    }
+
+    pub fn compute_fuzzy_results(&self, query: &str) -> Vec<SearchHit> {
+        let matcher = SkimMatcherV2::default();
+        let q = query.trim();
+
+        if q.is_empty() {
+            return self
+                .vault
+                .files
+                .iter()
+                .take(40)
+                .map(|f| {
+                    let subtitle = if let Some(n) = self.vault.notes.get(&f.rel_path) {
+                        if n.tags.is_empty() {
+                            f.rel_path.clone()
+                        } else {
+                            format!("{}  ♯ {}", f.rel_path, n.tags.join(" #"))
+                        }
+                    } else {
+                        f.rel_path.clone()
+                    };
+                    SearchHit {
+                        rel_path: f.rel_path.clone(),
+                        title: f.stem.clone(),
+                        subtitle,
+                        score: 0,
+                        line: None,
+                    }
+                })
+                .collect();
+        }
+
+        let mut hits: Vec<SearchHit> = Vec::new();
+        for f in &self.vault.files {
+            if let Some(note) = self.vault.notes.get(&f.rel_path) {
+                let mut best_score = matcher
+                    .fuzzy_match(note.display_title(), q)
+                    .map(|s| s + 50);
+                if let Some(s) = matcher.fuzzy_match(&f.rel_path, q) {
+                    best_score = Some(best_score.map_or(s + 30, |b| b.max(s + 30)));
+                }
+                for alias in &note.aliases {
+                    if let Some(s) = matcher.fuzzy_match(alias, q) {
+                        best_score = Some(best_score.map_or(s + 40, |b| b.max(s + 40)));
+                    }
+                }
+                for tag in &note.tags {
+                    if let Some(s) = matcher.fuzzy_match(&format!("#{}", tag), q) {
+                        best_score = Some(best_score.map_or(s + 35, |b| b.max(s + 35)));
+                    }
+                }
+
+                let mut matched_line: Option<(usize, String)> = None;
+                let (_, body, offset) = extract_frontmatter(&note.raw_content);
+                let q_lower = q.to_ascii_lowercase();
+                for (idx, line) in body.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(&q_lower) {
+                        matched_line = Some((offset + idx, line.trim().to_string()));
+                        best_score = Some(best_score.unwrap_or(20) + 15);
+                        break;
+                    }
+                }
+
+                if let Some(score) = best_score {
+                    let subtitle = matched_line
+                        .as_ref()
+                        .map(|(l, s)| format!("L{}: {}", l + 1, s))
+                        .unwrap_or_else(|| f.rel_path.clone());
+                    hits.push(SearchHit {
+                        rel_path: f.rel_path.clone(),
+                        title: note.display_title().to_string(),
+                        subtitle,
+                        score,
+                        line: matched_line.map(|(l, _)| l),
+                    });
+                }
+            } else if let Some(score) = matcher.fuzzy_match(&f.rel_path, q) {
+                hits.push(SearchHit {
+                    rel_path: f.rel_path.clone(),
+                    title: f.name.clone(),
+                    subtitle: f.rel_path.clone(),
+                    score,
+                    line: None,
+                });
+            }
+        }
+
+        hits.sort_by(|a, b| b.score.cmp(&a.score));
+        hits.truncate(40);
+        hits
+    }
+}

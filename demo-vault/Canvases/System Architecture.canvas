@@ -1,0 +1,70 @@
+{
+  "nodes": [
+    {
+      "id": "laptop",
+      "type": "text",
+      "x": -380,
+      "y": -60,
+      "width": 250,
+      "height": 120,
+      "color": "5",
+      "text": "# Corporate Laptop\nSSH Client + Browser\n(No Obsidian Needed)"
+    },
+    {
+      "id": "tunnel",
+      "type": "file",
+      "x": -40,
+      "y": -60,
+      "width": 260,
+      "height": 120,
+      "color": "4",
+      "file": "Projects/Cloudflare Tunnel Setup.md"
+    },
+    {
+      "id": "orbit",
+      "type": "file",
+      "x": 310,
+      "y": -140,
+      "width": 270,
+      "height": 120,
+      "color": "6",
+      "file": "Welcome to Orbit KB.md"
+    },
+    {
+      "id": "bases",
+      "type": "file",
+      "x": 310,
+      "y": 40,
+      "width": 270,
+      "height": 120,
+      "color": "2",
+      "file": "Bases/Projects Tracker.base"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "fromNode": "laptop",
+      "fromSide": "right",
+      "toNode": "tunnel",
+      "toSide": "left",
+      "label": "SSH + HTTPS"
+    },
+    {
+      "id": "e2",
+      "fromNode": "tunnel",
+      "fromSide": "right",
+      "toNode": "orbit",
+      "toSide": "left",
+      "label": "Ratatui TUI"
+    },
+    {
+      "id": "e3",
+      "fromNode": "tunnel",
+      "fromSide": "right",
+      "toNode": "bases",
+      "toSide": "left",
+      "label": ".base + Downloads"
+    }
+  ]
+}

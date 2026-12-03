@@ -1,0 +1,171 @@
+use orbit_kb::app::{ActiveTab, App};
+use orbit_kb::base::{BaseViewKind, evaluate_base_view, parse_base_yaml};
+use orbit_kb::config::AppConfig;
+use orbit_kb::mindmap::MindMapSubMode;
+use orbit_kb::seed::seed_sample_vault;
+use orbit_kb::transfer::TransferRegistry;
+use orbit_kb::ui;
+use orbit_kb::vault::VaultIndex;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::fs;
+use tokio::sync::mpsc;
+
+#[test]
+fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
+    let tmp = std::env::temp_dir().join(format!("orbit_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 1. Seed rich sample Second Brain
+    seed_sample_vault(&tmp).expect("seed sample vault");
+
+    // 2. Scan vault & verify notes, aliases, backlinks, bases, canvases, CSV, PNG
+    let mut vault = VaultIndex::scan(&tmp).expect("scan vault");
+    assert_eq!(vault.notes.len(), 6);
+    assert_eq!(vault.base_files().len(), 2);
+    assert_eq!(vault.canvas_files().len(), 1);
+
+    // Resolve alias ("Home" -> "Welcome to Orbit KB.md")
+    assert_eq!(
+        vault.resolve_link_target("Home").as_deref(),
+        Some("Welcome to Orbit KB.md")
+    );
+
+    // Verify incoming backlinks on Cloudflare Tunnel Setup
+    let cf_backlinks = vault
+        .backlinks
+        .get("Projects/Cloudflare Tunnel Setup.md")
+        .expect("has backlinks");
+    assert!(cf_backlinks.len() >= 2);
+
+    // 3. Evaluate Projects Tracker.base across Table, Kanban, and Cards
+    let base_raw = fs::read_to_string(tmp.join("Bases/Projects Tracker.base")).unwrap();
+    let spec = parse_base_yaml(&base_raw).unwrap();
+    let table_eval = evaluate_base_view(&spec, 0, None, &vault);
+    assert_eq!(table_eval.rows.len(), 3);
+    assert!(
+        table_eval
+            .summary_row
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("2340"))
+    );
+
+    let kanban_eval = evaluate_base_view(&spec, 1, Some(BaseViewKind::Kanban), &vault);
+    assert!(kanban_eval.groups.len() >= 2);
+
+    // 4. Test vault-wide [[Wikilink]] refactoring on note rename!
+    let (new_rel, refactored_count) = vault
+        .rename_file("Projects/Orbit Migration.md", "Orbit Rollout.md")
+        .expect("rename note");
+    assert_eq!(new_rel, "Projects/Orbit Rollout.md");
+    assert!(refactored_count >= 3);
+    let updated_welcome = fs::read_to_string(tmp.join("Welcome to Orbit KB.md")).unwrap();
+    assert!(updated_welcome.contains("[[Orbit Rollout"));
+
+    // 5. Render every single Ratatui Tab & MindMap SubMode headlessly to ensure zero panics!
+    let config = AppConfig::load(&tmp);
+    // Clean install default: optional SSH/Remote transfer server must be OFF by default
+    assert!(!config.server.enabled);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let reg = TransferRegistry::new(vault.root.clone(), config.attachments_folder.clone(), tx);
+    let mut app = App::new(vault, config, reg, rx);
+
+    let backend = TestBackend::new(128, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    for tab in ActiveTab::ALL {
+        app.tab = tab;
+        terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    }
+
+    app.tab = ActiveTab::MindMap;
+    for sub in [
+        MindMapSubMode::HeadingTree,
+        MindMapSubMode::KnowledgeGraph,
+        MindMapSubMode::CanvasBoard,
+    ] {
+        app.mind_mode = sub;
+        terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    }
+
+    // Exercise Radial/Tree + Compact Mind Map and Radial-Rings + #Tag Graph modes
+    app.mind_mode = MindMapSubMode::HeadingTree;
+    app.mind_compact = true;
+    app.mind_layout = orbit_kb::mindmap::MindMapLayout::LeftToRight;
+    app.refresh_mindmap_and_graph();
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    app.mind_mode = MindMapSubMode::KnowledgeGraph;
+    app.graph_layout = orbit_kb::mindmap::GraphLayoutMode::RadialRings;
+    app.graph_show_tags = true;
+    app.refresh_mindmap_and_graph();
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    // Exercise first-run Vault Picker modal rendering
+    app.open_vault_picker(true);
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    app.modal = orbit_kb::app::ModalOverlay::None;
+
+    // Also test built-in Split Editor rendering
+    app.start_builtin_editor(Some("Welcome to Orbit KB.md".to_string()));
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    // 6. Test direct mouse-clicking on a [[Wikilink]] inside a rendered Markdown table & YAML!
+    app.editor = None;
+    app.tab = ActiveTab::Note;
+    app.load_file("Welcome to Orbit KB.md", false);
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    let link_rect = app
+        .click_regions
+        .borrow()
+        .iter()
+        .find_map(|r| match &r.target {
+            orbit_kb::app::ClickTarget::FollowWikiLink { target, .. }
+                if target == "Second Brain Workflow" =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("should record exact click region for [[Second Brain Workflow]] in table");
+
+    let click_ev = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: link_rect.x + 1,
+        row: link_rect.y,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    };
+    app.handle_mouse(click_ev, 128, 40);
+    assert_eq!(
+        app.active_file.as_deref(),
+        Some("Notes/Second Brain Workflow.md")
+    );
+
+    // Clicking the Back (`◀`) button in top bar should return to Welcome to Orbit KB.md!
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    let back_rect = app
+        .click_regions
+        .borrow()
+        .iter()
+        .find_map(|r| match &r.target {
+            orbit_kb::app::ClickTarget::NavigateBack => Some(r.rect),
+            _ => None,
+        })
+        .expect("back history pill should be clickable");
+    app.handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: back_rect.x,
+            row: back_rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        128,
+        40,
+    );
+    assert_eq!(app.active_file.as_deref(), Some("Welcome to Orbit KB.md"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

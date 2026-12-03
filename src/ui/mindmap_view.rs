@@ -1,0 +1,1639 @@
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, ClickTarget};
+use crate::mindmap::MindMapSubMode;
+use crate::mindmap::canvas::CanvasNode;
+use crate::mindmap::tree::{MindNodeKind, MindSide, breadcrumb_for_node};
+use crate::theme::Theme;
+
+// Bitmask flags for seamless box-drawing connectors
+const CONN_UP: u8 = 1;
+const CONN_DOWN: u8 = 2;
+const CONN_LEFT: u8 = 4;
+const CONN_RIGHT: u8 = 8;
+
+struct ConnectorGrid {
+    cells: HashMap<(i32, i32), (u8, Color)>,
+}
+
+impl ConnectorGrid {
+    fn new() -> Self {
+        Self {
+            cells: HashMap::new(),
+        }
+    }
+
+    fn or_bits(&mut self, x: i32, y: i32, bits: u8, color: Color) {
+        let entry = self.cells.entry((x, y)).or_insert((0, color));
+        entry.0 |= bits;
+        entry.1 = color;
+    }
+
+    /// Connect horizontal segment between `x1` and `x2` (inclusive) at row `y`.
+    fn add_h_seg(&mut self, x1: i32, x2: i32, y: i32, color: Color) {
+        if x1 == x2 {
+            return;
+        }
+        let (lo, hi) = if x1 < x2 { (x1, x2) } else { (x2, x1) };
+        for x in lo..=hi {
+            let mut bits = 0u8;
+            if x > lo {
+                bits |= CONN_LEFT;
+            }
+            if x < hi {
+                bits |= CONN_RIGHT;
+            }
+            self.or_bits(x, y, bits, color);
+        }
+    }
+
+    /// Connect vertical segment between `y1` and `y2` (inclusive) at column `x`.
+    fn add_v_seg(&mut self, x: i32, y1: i32, y2: i32, color: Color) {
+        if y1 == y2 {
+            return;
+        }
+        let (lo, hi) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
+        for y in lo..=hi {
+            let mut bits = 0u8;
+            if y > lo {
+                bits |= CONN_UP;
+            }
+            if y < hi {
+                bits |= CONN_DOWN;
+            }
+            self.or_bits(x, y, bits, color);
+        }
+    }
+
+    fn mask_to_char(mask: u8) -> char {
+        match mask {
+            m if m == CONN_UP | CONN_DOWN => '│',
+            m if m == CONN_LEFT | CONN_RIGHT => '─',
+            m if m == CONN_DOWN | CONN_RIGHT => '╭',
+            m if m == CONN_DOWN | CONN_LEFT => '╮',
+            m if m == CONN_UP | CONN_RIGHT => '╰',
+            m if m == CONN_UP | CONN_LEFT => '╯',
+            m if m == CONN_UP | CONN_DOWN | CONN_RIGHT => '├',
+            m if m == CONN_UP | CONN_DOWN | CONN_LEFT => '┤',
+            m if m == CONN_LEFT | CONN_RIGHT | CONN_DOWN => '┬',
+            m if m == CONN_LEFT | CONN_RIGHT | CONN_UP => '┴',
+            m if m == CONN_UP | CONN_DOWN | CONN_LEFT | CONN_RIGHT => '┼',
+            m if m == CONN_UP || m == CONN_DOWN => '│',
+            _ => '─',
+        }
+    }
+
+    fn render(&self, buf: &mut Buffer, inner: Rect, scroll_x: i32, scroll_y: i32) {
+        for (&(vx, vy), &(mask, color)) in &self.cells {
+            let rx = vx - scroll_x;
+            let ry = vy - scroll_y;
+            if rx >= 0 && ry >= 0 && (rx as u16) < inner.width && (ry as u16) < inner.height {
+                if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                    cell.set_char(Self::mask_to_char(mask))
+                        .set_style(Style::default().fg(color));
+                }
+            }
+        }
+    }
+}
+
+fn branch_color(theme: &Theme, idx: usize) -> Color {
+    let palette = [
+        theme.accent,
+        theme.accent_secondary,
+        theme.wikilink,
+        theme.success,
+        theme.warning,
+        theme.h1,
+        theme.h2,
+        theme.h3,
+    ];
+    palette[idx % palette.len()]
+}
+
+fn canvas_obsidian_color(theme: &Theme, code: Option<&str>, node_type: &str) -> Color {
+    match code {
+        Some("1") => theme.error,
+        Some("2") => theme.warning,
+        Some("3") => theme.h3,
+        Some("4") => theme.success,
+        Some("5") => theme.accent,
+        Some("6") => theme.accent_secondary,
+        _ => match node_type {
+            "file" => theme.wikilink,
+            "link" => theme.accent_secondary,
+            "group" => theme.border_focused,
+            _ => theme.accent,
+        },
+    }
+}
+
+pub fn draw_mindmap_tab(f: &mut Frame, area: Rect, app: &App) {
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(8)])
+        .split(area);
+
+    let border_type = app.config.border_style.to_border_type();
+    let modes = [
+        MindMapSubMode::HeadingTree,
+        MindMapSubMode::KnowledgeGraph,
+        MindMapSubMode::CanvasBoard,
+    ];
+
+    let mut pills = vec![Span::raw(" ")];
+    let mut cur_x = split[0].x + 2;
+    let bar_y = split[0].y + 1;
+    for mode in modes {
+        let active = app.mind_mode == mode;
+        let st = if active {
+            Style::default()
+                .fg(app.theme.bg)
+                .bg(app.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(app.theme.fg_dim)
+                .bg(app.theme.bg_elevated)
+        };
+        let lbl = format!(" ✦ {} ", mode.label());
+        let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
+        app.register_click_region(
+            Rect::new(cur_x, bar_y, w, 1),
+            ClickTarget::SwitchMindMode(mode),
+        );
+        cur_x = cur_x.saturating_add(w + 2);
+        pills.push(Span::styled(lbl, st));
+        pills.push(Span::raw("  "));
+    }
+
+    let hint = match app.mind_mode {
+        MindMapSubMode::HeadingTree => {
+            "│ [m] mode · [L] radial/tree · [c] compact · [d] bullets · Space fold · [e] fold all · Enter jump"
+        }
+        MindMapSubMode::KnowledgeGraph => {
+            "│ [m] mode · [g] local/global · [L] force/radial · [#] tags · [O] orphans · [f] filter · [o] open"
+        }
+        MindMapSubMode::CanvasBoard => {
+            "│ [m] mode · [ / ] canvas · [a] card · [e] edit · [c] link · [x] del · HJKL move · [0] fit"
+        }
+    };
+    pills.push(Span::styled(hint, Style::default().fg(app.theme.fg_muted)));
+
+    let bar = Paragraph::new(Line::from(pills)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(border_type)
+            .border_style(app.theme.border_style(false))
+            .style(Style::default().bg(app.theme.bg_panel)),
+    );
+    f.render_widget(bar, split[0]);
+
+    match app.mind_mode {
+        MindMapSubMode::HeadingTree => draw_heading_mind_tree(f, split[1], app),
+        MindMapSubMode::KnowledgeGraph => draw_knowledge_graph(f, split[1], app),
+        MindMapSubMode::CanvasBoard => draw_canvas_board(f, split[1], app),
+    }
+}
+
+// ============================================================================
+// 1. HEADING MIND MAP (Bidirectional Radial + Tree + Bitmask Connectors)
+// ============================================================================
+
+fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
+    let border_type = app.config.border_style.to_border_type();
+    let title = app.active_file.as_deref().unwrap_or("Mind Map");
+    let crumb = breadcrumb_for_node(&app.mind_nodes, app.mind_selected_idx).join(" › ");
+    let density_lbl = if app.mind_compact { "Compact" } else { "Boxed" };
+
+    let header_title = format!(
+        " ❖ {} · {} · {} ({} nodes) ",
+        title,
+        app.mind_layout.label(),
+        density_lbl,
+        app.mind_nodes.len()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(true))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(header_title, app.theme.title_style(true)))
+        .title_bottom(Span::styled(
+            format!(" {} ", truncate_chars(&crumb, area.width.saturating_sub(6) as usize)),
+            Style::default().fg(app.theme.fg_dim),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if app.mind_nodes.is_empty() || inner.width < 10 || inner.height < 4 {
+        return;
+    }
+
+    // Compute total virtual canvas extent
+    let max_vx = app
+        .mind_nodes
+        .iter()
+        .map(|n| n.x + n.width as i32)
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let max_vy = app
+        .mind_nodes
+        .iter()
+        .map(|n| n.y + n.height as i32)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    // Smoothly center viewport around selected node (or center whole tree if it fits!)
+    let sel = app
+        .mind_nodes
+        .get(app.mind_selected_idx)
+        .unwrap_or(&app.mind_nodes[0]);
+    let view_w = inner.width as i32;
+    let view_h = inner.height as i32;
+
+    let base_scroll_x = if max_vx <= view_w {
+        // Center horizontally in viewport!
+        -((view_w - max_vx) / 2)
+    } else {
+        let sel_center_x = sel.x + sel.width as i32 / 2;
+        (sel_center_x - view_w / 2).clamp(0, (max_vx - view_w).max(0))
+    };
+
+    let base_scroll_y = if max_vy <= view_h {
+        -((view_h - max_vy) / 2)
+    } else {
+        let sel_center_y = sel.y + sel.height as i32 / 2;
+        (sel_center_y - view_h / 2).clamp(0, (max_vy - view_h).max(0))
+    };
+
+    let scroll_x = base_scroll_x + app.mind_pan.0;
+    let scroll_y = base_scroll_y + app.mind_pan.1;
+
+    let id_map: HashMap<usize, usize> = app
+        .mind_nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, n)| (n.id, idx))
+        .collect();
+
+    // 1. Build flawless bitmask connectors for all visible parent→child edges
+    let mut grid = ConnectorGrid::new();
+    let mut arrowheads: Vec<(i32, i32, char, Color)> = Vec::new();
+
+    for node in &app.mind_nodes {
+        let Some(pid) = node.parent_id else {
+            continue;
+        };
+        let Some(&p_idx) = id_map.get(&pid) else {
+            continue;
+        };
+        let parent = &app.mind_nodes[p_idx];
+        let col = branch_color(&app.theme, node.branch_idx);
+
+        let parent_cy = parent.y + (parent.height as i32) / 2;
+        let child_cy = node.y + (node.height as i32) / 2;
+
+        match node.side {
+            MindSide::Left => {
+                // Parent left edge -> leftward to child right edge
+                let start_x = parent.x - 1;
+                let end_x = node.x + node.width as i32;
+                let mid_x = (start_x + end_x) / 2;
+                grid.add_h_seg(start_x, mid_x, parent_cy, col);
+                grid.add_v_seg(mid_x, parent_cy, child_cy, col);
+                grid.add_h_seg(mid_x, end_x, child_cy, col);
+                // Ensure horizontal arm reaches seamlessly into parent & child
+                grid.or_bits(start_x, parent_cy, CONN_RIGHT, col);
+                arrowheads.push((end_x, child_cy, '◀', col));
+            }
+            MindSide::Right | MindSide::Center => {
+                // Parent right edge -> rightward to child left edge
+                let start_x = parent.x + parent.width as i32;
+                let end_x = node.x - 1;
+                let mid_x = (start_x + end_x) / 2;
+                grid.add_h_seg(start_x, mid_x, parent_cy, col);
+                grid.add_v_seg(mid_x, parent_cy, child_cy, col);
+                grid.add_h_seg(mid_x, end_x, child_cy, col);
+                grid.or_bits(start_x, parent_cy, CONN_LEFT, col);
+                arrowheads.push((end_x, child_cy, '▶', col));
+            }
+        }
+    }
+
+    let buf = f.buffer_mut();
+    grid.render(buf, inner, scroll_x, scroll_y);
+
+    // Draw crisp arrowheads at child attachment points
+    for (vx, vy, ch, col) in arrowheads {
+        let rx = vx - scroll_x;
+        let ry = vy - scroll_y;
+        if rx >= 0 && ry >= 0 && (rx as u16) < inner.width && (ry as u16) < inner.height {
+            if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                cell.set_char(ch).set_style(Style::default().fg(col));
+            }
+        }
+    }
+
+    // 2. Render Mind Map Nodes (clipped cleanly, never dangling)
+    let box_chars = app.config.border_style.table_chars();
+    for (idx, node) in app.mind_nodes.iter().enumerate() {
+        let is_sel = idx == app.mind_selected_idx;
+        let col = match node.kind {
+            MindNodeKind::Root => app.theme.accent,
+            MindNodeKind::Task(true) => app.theme.success,
+            MindNodeKind::Task(false) => app.theme.warning,
+            _ => branch_color(&app.theme, node.branch_idx),
+        };
+
+        let fold_suffix = if node.is_collapsed {
+            format!(" [+{}]", node.hidden_descendants)
+        } else if node.has_children {
+            " [−]".to_string()
+        } else {
+            String::new()
+        };
+
+        let full_text = format!("{}{}", node.label, fold_suffix);
+        let left_vx = node.x;
+        let top_vy = node.y;
+        let w = node.width as i32;
+        let h = node.height as i32;
+
+        // Completely offscreen? Skip cleanly.
+        if left_vx + w <= scroll_x
+            || left_vx >= scroll_x + view_w
+            || top_vy + h <= scroll_y
+            || top_vy >= scroll_y + view_h
+        {
+            continue;
+        }
+
+        // Visible clipped rect for click registration
+        let vis_x1 = (left_vx - scroll_x).max(0) as u16;
+        let vis_y1 = (top_vy - scroll_y).max(0) as u16;
+        let vis_x2 = (left_vx + w - scroll_x).min(view_w).max(0) as u16;
+        let vis_y2 = (top_vy + h - scroll_y).min(view_h).max(0) as u16;
+        if vis_x2 > vis_x1 && vis_y2 > vis_y1 {
+            app.register_click_region(
+                Rect::new(
+                    inner.x + vis_x1,
+                    inner.y + vis_y1,
+                    vis_x2 - vis_x1,
+                    vis_y2 - vis_y1,
+                ),
+                ClickTarget::SelectMindNode(idx),
+            );
+        }
+
+        let bg = if is_sel {
+            col
+        } else if node.kind == MindNodeKind::Root {
+            app.theme.bg_selection
+        } else {
+            app.theme.bg_elevated
+        };
+        let fg = if is_sel {
+            app.theme.bg
+        } else if node.kind == MindNodeKind::Root {
+            app.theme.fg
+        } else {
+            app.theme.fg
+        };
+        let border_fg = if is_sel { app.theme.warning } else { col };
+        let text_mod = if is_sel || node.kind == MindNodeKind::Root || matches!(node.kind, MindNodeKind::Heading(1 | 2)) {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        };
+
+        if app.mind_compact {
+            // Sleek 1-row pill: `▎ Label [−] `
+            let inner_max = (w - 3).max(1) as usize;
+            let clipped_lbl = truncate_chars(&full_text, inner_max);
+            let pill = format!(" {} ", clipped_lbl);
+            for dx in 0..w {
+                let vx = left_vx + dx;
+                let rx = vx - scroll_x;
+                let ry = top_vy - scroll_y;
+                if rx < 0 || ry < 0 || rx >= view_w || ry >= view_h {
+                    continue;
+                }
+                if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                    if dx == 0 {
+                        cell.set_char('▎')
+                            .set_style(Style::default().fg(border_fg).bg(bg));
+                    } else {
+                        cell.set_char(' ')
+                            .set_style(Style::default().fg(fg).bg(bg).add_modifier(text_mod));
+                    }
+                }
+            }
+            put_clipped_str(
+                buf,
+                inner,
+                left_vx + 1 - scroll_x,
+                top_vy - scroll_y,
+                (w - 1).max(0) as u16,
+                &pill,
+                Style::default().fg(fg).bg(bg).add_modifier(text_mod),
+            );
+        } else {
+            // Crisp 3-row box with safe virtual clipping!
+            let inner_max = (w - 4).max(1) as usize;
+            let clipped_lbl = truncate_chars(&full_text, inner_max);
+            let b_style = Style::default()
+                .fg(border_fg)
+                .bg(bg)
+                .add_modifier(if is_sel || node.kind == MindNodeKind::Root {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                });
+            let t_style = Style::default().fg(fg).bg(bg).add_modifier(text_mod);
+
+            for dy in 0..h {
+                let ry = top_vy + dy - scroll_y;
+                if ry < 0 || ry >= view_h {
+                    continue;
+                }
+                for dx in 0..w {
+                    let rx = left_vx + dx - scroll_x;
+                    if rx < 0 || rx >= view_w {
+                        continue;
+                    }
+                    let ch = if dy == 0 {
+                        if dx == 0 {
+                            box_chars.top_left
+                        } else if dx == w - 1 {
+                            box_chars.top_right
+                        } else {
+                            box_chars.horiz
+                        }
+                    } else if dy == h - 1 {
+                        if dx == 0 {
+                            box_chars.bot_left
+                        } else if dx == w - 1 {
+                            box_chars.bot_right
+                        } else {
+                            box_chars.horiz
+                        }
+                    } else if dx == 0 || dx == w - 1 {
+                        box_chars.vert
+                    } else {
+                        ' '
+                    };
+                    let st = if dy == 0 || dy == h - 1 || dx == 0 || dx == w - 1 {
+                        b_style
+                    } else {
+                        t_style
+                    };
+                    if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                        cell.set_char(ch).set_style(st);
+                    }
+                }
+            }
+            // Write centered/padded text on middle row
+            put_clipped_str(
+                buf,
+                inner,
+                left_vx + 2 - scroll_x,
+                top_vy + 1 - scroll_y,
+                (w - 4).max(0) as u16,
+                &clipped_lbl,
+                t_style,
+            );
+        }
+    }
+
+    // 3. Draw subtle scroll-overflow indicators if tree extends past viewport
+    let ind_style = Style::default()
+        .fg(app.theme.warning)
+        .bg(app.theme.bg_elevated)
+        .add_modifier(Modifier::BOLD);
+    if scroll_x > 1 {
+        put_clipped_str(buf, inner, 0, (inner.height / 2) as i32, 3, " ◀ ", ind_style);
+    }
+    if scroll_x + view_w < max_vx {
+        put_clipped_str(
+            buf,
+            inner,
+            view_w - 3,
+            (inner.height / 2) as i32,
+            3,
+            " ▶ ",
+            ind_style,
+        );
+    }
+    if scroll_y > 0 {
+        put_clipped_str(buf, inner, (inner.width / 2) as i32, 0, 3, " ▲ ", ind_style);
+    }
+    if scroll_y + view_h < max_vy {
+        put_clipped_str(
+            buf,
+            inner,
+            (inner.width / 2) as i32,
+            view_h - 1,
+            3,
+            " ▼ ",
+            ind_style,
+        );
+    }
+}
+
+// ============================================================================
+// 2. OBSIDIAN-GRADE WIKILINK KNOWLEDGE GRAPH
+// ============================================================================
+
+fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(73), Constraint::Percentage(27)])
+        .split(area);
+
+    let border_type = app.config.border_style.to_border_type();
+    let Some(graph) = &app.graph else {
+        return;
+    };
+
+    let scope = if graph.local_mode {
+        format!("Local ({}-hop)", graph.max_hops)
+    } else {
+        "Global Vault".to_string()
+    };
+    let filter_badge = if app.graph_filtering {
+        format!(" · Filter: {}▌", app.graph_filter)
+    } else if !app.graph_filter.is_empty() {
+        format!(" · Filter: '{}'", app.graph_filter)
+    } else {
+        String::new()
+    };
+
+    // Auto-fit bounds with zoom & pan!
+    let (b_min_x, b_max_x, b_min_y, b_max_y) = graph.bounds();
+    let mid_x = (b_min_x + b_max_x) / 2.0 + app.graph_pan.0;
+    let mid_y = (b_min_y + b_max_y) / 2.0 + app.graph_pan.1;
+    let half_w = ((b_max_x - b_min_x) / 2.0) / app.graph_zoom.max(0.2);
+    let half_h = ((b_max_y - b_min_y) / 2.0) / app.graph_zoom.max(0.2);
+    let x_bounds = [mid_x - half_w, mid_x + half_w];
+    let y_bounds = [mid_y - half_h, mid_y + half_h];
+
+    let selected_idx = app
+        .graph_selected_idx
+        .min(graph.nodes.len().saturating_sub(1));
+    let neighbors = graph.neighbors_of(selected_idx);
+    let theme = app.theme.clone();
+
+    let graph_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(theme.border_style(true))
+        .style(Style::default().bg(theme.bg_panel))
+        .title(Span::styled(
+            format!(
+                " ◉ Knowledge Graph — {} · {} ({} nodes, {} links){} ",
+                scope,
+                graph.layout_mode.label(),
+                graph.nodes.len(),
+                graph.edges.len(),
+                filter_badge,
+            ),
+            theme.title_style(true),
+        ))
+        .title_bottom(Span::styled(
+            format!(
+                " Zoom {:.0}% · [0] Fit · [ / ] Hops:{} · [O] Orphans:{} · [#] Tags:{} ",
+                app.graph_zoom * 100.0,
+                app.graph_hops,
+                if app.graph_show_orphans { "On" } else { "Off" },
+                if app.graph_show_tags { "On" } else { "Off" },
+            ),
+            Style::default().fg(theme.fg_muted),
+        ));
+    let inner = graph_block.inner(chunks[0]);
+
+    // Layer 1: High-res Braille edges (dim background edges first, bright 1-hop neighborhood edges on top!)
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds(x_bounds)
+        .y_bounds(y_bounds)
+        .background_color(theme.bg_panel)
+        .block(graph_block)
+        .paint(|ctx| {
+            // Background edges (dimmed — Obsidian focus mode!)
+            for edge in &graph.edges {
+                let touches_sel = edge.from_idx == selected_idx || edge.to_idx == selected_idx;
+                if touches_sel {
+                    continue;
+                }
+                let n1 = &graph.nodes[edge.from_idx];
+                let n2 = &graph.nodes[edge.to_idx];
+                ctx.draw(&CanvasLine {
+                    x1: n1.x,
+                    y1: n1.y,
+                    x2: n2.x,
+                    y2: n2.y,
+                    color: theme.border,
+                });
+            }
+            // Highlighted edges touching selected node
+            for edge in &graph.edges {
+                let is_out = edge.from_idx == selected_idx;
+                let is_in = edge.to_idx == selected_idx;
+                if !is_out && !is_in {
+                    continue;
+                }
+                let n1 = &graph.nodes[edge.from_idx];
+                let n2 = &graph.nodes[edge.to_idx];
+                let col = if edge.is_tag_edge {
+                    theme.tag_fg
+                } else if is_out {
+                    theme.accent
+                } else {
+                    theme.accent_secondary
+                };
+                ctx.draw(&CanvasLine {
+                    x1: n1.x,
+                    y1: n1.y,
+                    x2: n2.x,
+                    y2: n2.y,
+                    color: col,
+                });
+            }
+        });
+
+    f.render_widget(canvas, chunks[0]);
+
+    // Layer 2: Crisp terminal node dots + collision-free labels rendered cleanly over edges!
+    if !graph.nodes.is_empty() && inner.width >= 8 && inner.height >= 4 {
+        let buf = f.buffer_mut();
+        let w = inner.width as usize;
+        let h = inner.height as usize;
+        let mut occupied = vec![vec![false; w]; h];
+
+        let project = |wx: f64, wy: f64| -> Option<(usize, usize)> {
+            let nx = (wx - x_bounds[0]) / (x_bounds[1] - x_bounds[0]).max(0.001);
+            let ny = (y_bounds[1] - wy) / (y_bounds[1] - y_bounds[0]).max(0.001);
+            if !(-0.02..=1.02).contains(&nx) || !(-0.02..=1.02).contains(&ny) {
+                return None;
+            }
+            let cx = (nx * (w.saturating_sub(1)) as f64).round() as isize;
+            let cy = (ny * (h.saturating_sub(1)) as f64).round() as isize;
+            if cx >= 0 && cy >= 0 && (cx as usize) < w && (cy as usize) < h {
+                Some((cx as usize, cy as usize))
+            } else {
+                None
+            }
+        };
+
+        let mut projected: Vec<Option<(usize, usize)>> = Vec::with_capacity(graph.nodes.len());
+        for node in &graph.nodes {
+            let p = project(node.x, node.y);
+            if let Some((cx, cy)) = p {
+                occupied[cy][cx] = true;
+            }
+            projected.push(p);
+        }
+
+        // Render node markers first so every node has a clear visual anchor
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            let Some((cx, cy)) = projected[idx] else {
+                continue;
+            };
+            let is_sel = idx == selected_idx;
+            let is_neighbor = neighbors.contains(&idx);
+            let glyph = if is_sel {
+                '◆'
+            } else if node.is_tag_node {
+                '♯'
+            } else if node.is_center {
+                '◎'
+            } else if node.degree >= 4 {
+                '◉'
+            } else if node.is_orphan {
+                '○'
+            } else {
+                '●'
+            };
+
+            let col = if is_sel {
+                theme.warning
+            } else if node.is_tag_node {
+                theme.tag_fg
+            } else if node.is_center {
+                theme.accent
+            } else if is_neighbor {
+                branch_color(&theme, node.color_group)
+            } else {
+                // Obsidian focus dimming for unrelated nodes!
+                theme.fg_muted
+            };
+
+            if let Some(cell) = buf.cell_mut((inner.x + cx as u16, inner.y + cy as u16)) {
+                cell.set_char(glyph).set_style(
+                    Style::default()
+                        .fg(col)
+                        .bg(theme.bg_panel)
+                        .add_modifier(if is_sel || is_neighbor || node.is_center {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                );
+            }
+            app.register_click_region(
+                Rect::new(inner.x + cx as u16, inner.y + cy as u16, 1, 1),
+                ClickTarget::SelectGraphNode(idx),
+            );
+        }
+
+        // Priority-ordered collision-free label placement!
+        let mut order: Vec<usize> = (0..graph.nodes.len()).collect();
+        order.sort_by_key(|&idx| {
+            let n = &graph.nodes[idx];
+            let prio = if idx == selected_idx {
+                0usize
+            } else if n.is_center {
+                1
+            } else if neighbors.contains(&idx) {
+                2
+            } else {
+                3
+            };
+            (prio, usize::MAX - n.degree)
+        });
+
+        for idx in order {
+            let Some((cx, cy)) = projected[idx] else {
+                continue;
+            };
+            let node = &graph.nodes[idx];
+            let is_sel = idx == selected_idx;
+            let is_neighbor = neighbors.contains(&idx);
+            let max_lbl = if is_sel { 26 } else { 20 };
+            let raw_lbl = truncate_chars(&node.label, max_lbl);
+            let display = if is_sel {
+                format!(" {} ", raw_lbl)
+            } else {
+                raw_lbl
+            };
+            let lw = UnicodeWidthStr::width(display.as_str()).max(1);
+
+            // Try 4 non-overlapping label positions around (cx, cy): right, below, above, left
+            let candidates: [(isize, isize); 4] = [
+                (cx as isize + 2, cy as isize),
+                (cx as isize - (lw as isize / 2), cy as isize + 1),
+                (cx as isize - (lw as isize / 2), cy as isize - 1),
+                (cx as isize - lw as isize - 1, cy as isize),
+            ];
+
+            let mut chosen: Option<(usize, usize)> = None;
+            for (lx, ly) in candidates {
+                if ly < 0 || (ly as usize) >= h || lx < 0 || (lx as usize) + lw > w {
+                    continue;
+                }
+                let lx_u = lx as usize;
+                let ly_u = ly as usize;
+                let collides = (lx_u..(lx_u + lw)).any(|x| occupied[ly_u][x]);
+                if !collides {
+                    chosen = Some((lx_u, ly_u));
+                    break;
+                }
+            }
+
+            // Always render selected node's label even if crowded!
+            if chosen.is_none() && is_sel {
+                let lx = (cx + 2).min(w.saturating_sub(lw));
+                chosen = Some((lx, cy));
+            }
+
+            if let Some((lx, ly)) = chosen {
+                for x in lx..(lx + lw).min(w) {
+                    occupied[ly][x] = true;
+                }
+                let style = if is_sel {
+                    Style::default()
+                        .fg(theme.bg)
+                        .bg(theme.warning)
+                        .add_modifier(Modifier::BOLD)
+                } else if node.is_tag_node {
+                    Style::default().fg(theme.tag_fg).bg(theme.bg_panel)
+                } else if node.is_center {
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD)
+                } else if is_neighbor {
+                    Style::default()
+                        .fg(theme.fg)
+                        .bg(theme.bg_panel)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg_muted).bg(theme.bg_panel)
+                };
+
+                put_clipped_str(buf, inner, lx as i32, ly as i32, lw as u16, &display, style);
+                app.register_click_region(
+                    Rect::new(inner.x + lx as u16, inner.y + ly as u16, lw as u16, 1),
+                    ClickTarget::SelectGraphNode(idx),
+                );
+            }
+        }
+    }
+
+    // Right Inspector for Selected Node
+    let inspector_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(false))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(
+            " Node Inspector ([o] open) ",
+            app.theme.title_style(false),
+        ));
+    let insp_inner = inspector_block.inner(chunks[1]);
+
+    let mut info_lines: Vec<Line<'static>> = Vec::new();
+    let mut click_links: Vec<(usize, ClickTarget)> = Vec::new();
+
+    if let Some(node) = graph.nodes.get(selected_idx) {
+        let icon = if node.is_tag_node { "♯" } else { "◈" };
+        info_lines.push(Line::from(Span::styled(
+            format!(" {} {}", icon, node.label),
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        info_lines.push(Line::from(Span::styled(
+            format!("   {}  [{}]", node.rel_path, node.folder),
+            Style::default().fg(app.theme.fg_muted),
+        )));
+        info_lines.push(Line::from(vec![
+            Span::styled(
+                format!("   ↑ {} out", node.out_degree),
+                Style::default().fg(app.theme.accent),
+            ),
+            Span::styled("  ·  ", Style::default().fg(app.theme.fg_muted)),
+            Span::styled(
+                format!("↓ {} in", node.in_degree),
+                Style::default().fg(app.theme.accent_secondary),
+            ),
+            Span::styled(
+                format!("  ({} total)", node.degree),
+                Style::default().fg(app.theme.success),
+            ),
+        ]));
+        info_lines.push(Line::from(""));
+
+        if node.is_tag_node {
+            let tag_name = node.label.trim_start_matches('#');
+            info_lines.push(Line::from(Span::styled(
+                " Tagged Notes:",
+                Style::default()
+                    .fg(app.theme.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for (rel, n) in &app.vault.notes {
+                if n.tags.iter().any(|t| t == tag_name) {
+                    let line_idx = info_lines.len();
+                    info_lines.push(Line::from(Span::styled(
+                        format!("   ◈ {}", n.stem),
+                        Style::default().fg(app.theme.wikilink),
+                    )));
+                    click_links.push((line_idx, ClickTarget::OpenFile(rel.clone())));
+                }
+            }
+        } else {
+            if let Some(note) = app.vault.notes.get(&node.rel_path) {
+                if !note.tags.is_empty() {
+                    info_lines.push(Line::from(Span::styled(
+                        format!(" ♯{}", note.tags.join(" ♯")),
+                        Style::default().fg(app.theme.tag_fg),
+                    )));
+                    info_lines.push(Line::from(""));
+                }
+                if !note.wikilinks.is_empty() {
+                    info_lines.push(Line::from(Span::styled(
+                        format!(" Outgoing Links ({}):", note.wikilinks.len()),
+                        Style::default()
+                            .fg(app.theme.fg_dim)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    for wl in note.wikilinks.iter().take(6) {
+                        let line_idx = info_lines.len();
+                        info_lines.push(Line::from(Span::styled(
+                            format!("   → {}", wl.display_text()),
+                            Style::default().fg(app.theme.wikilink),
+                        )));
+                        click_links.push((
+                            line_idx,
+                            ClickTarget::FollowWikiLink {
+                                target: wl.target.clone(),
+                                subpath: wl.subpath.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+            if let Some(bls) = app.vault.backlinks.get(&node.rel_path) {
+                info_lines.push(Line::from(""));
+                info_lines.push(Line::from(Span::styled(
+                    format!(" Incoming Backlinks ({}):", bls.len()),
+                    Style::default()
+                        .fg(app.theme.fg_dim)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for b in bls.iter().take(6) {
+                    let line_idx = info_lines.len();
+                    info_lines.push(Line::from(Span::styled(
+                        format!("   ↩ {}", b.source_title),
+                        Style::default().fg(app.theme.accent_secondary),
+                    )));
+                    click_links.push((line_idx, ClickTarget::OpenFile(b.source_rel_path.clone())));
+                }
+            }
+        }
+
+        // Folder Color Legend
+        if !graph.folder_groups.is_empty() {
+            info_lines.push(Line::from(""));
+            info_lines.push(Line::from(Span::styled(
+                " Folder Groups:",
+                Style::default()
+                    .fg(app.theme.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for (g_idx, grp) in graph.folder_groups.iter().take(5).enumerate() {
+                info_lines.push(Line::from(vec![
+                    Span::styled("   ● ", Style::default().fg(branch_color(&app.theme, g_idx))),
+                    Span::styled(grp.clone(), Style::default().fg(app.theme.fg_dim)),
+                ]));
+            }
+        }
+    }
+
+    let inspector = Paragraph::new(info_lines)
+        .wrap(Wrap { trim: false })
+        .block(inspector_block);
+    f.render_widget(inspector, chunks[1]);
+
+    for (line_idx, target) in click_links {
+        if (line_idx as u16) < insp_inner.height {
+            app.register_click_region(
+                Rect::new(insp_inner.x, insp_inner.y + line_idx as u16, insp_inner.width, 1),
+                target,
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 3. OBSIDIAN .CANVAS SPATIAL BOARD (Crisp Box-Drawn Cards + Routed Edges)
+// ============================================================================
+
+fn draw_canvas_board(f: &mut Frame, area: Rect, app: &App) {
+    let border_type = app.config.border_style.to_border_type();
+    let Some((rel, doc)) = &app.active_canvas else {
+        let empty = Paragraph::new(
+            "\n  No Obsidian .canvas file found in vault.\n  Press [N] to create an interactive spatial .canvas board!",
+        )
+        .style(Style::default().fg(app.theme.fg_muted))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(app.theme.border_style(true))
+                .style(Style::default().bg(app.theme.bg_panel))
+                .title(" Obsidian .canvas "),
+        );
+        f.render_widget(empty, area);
+        return;
+    };
+
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(73), Constraint::Percentage(27)])
+        .split(area);
+
+    let sel_idx = app
+        .canvas_selected_node
+        .min(doc.nodes.len().saturating_sub(1));
+
+    let link_status = if let Some(src) = app.canvas_link_source {
+        let src_name = doc
+            .nodes
+            .get(src)
+            .map(|n| n.display_title())
+            .unwrap_or_else(|| "card".to_string());
+        format!(" · LINKING FROM '{}' (select target & press [c])", src_name)
+    } else {
+        String::new()
+    };
+
+    let board_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(true))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(
+            format!(
+                " ❖ Canvas: {} ({} cards, {} edges){} ",
+                rel,
+                doc.nodes.len(),
+                doc.edges.len(),
+                link_status
+            ),
+            app.theme.title_style(true),
+        ))
+        .title_bottom(Span::styled(
+            format!(
+                " Zoom {:.0}% · [+/-] Zoom · [w/a/s/d] Pan · [0] Fit · [HJKL] Move Card · [A] Add Note ",
+                app.canvas_zoom * 100.0
+            ),
+            Style::default().fg(app.theme.fg_muted),
+        ));
+    let inner = board_block.inner(chunks[0]);
+    f.render_widget(board_block, chunks[0]);
+
+    if inner.width >= 10 && inner.height >= 6 && !doc.nodes.is_empty() {
+        let (b_min_x, b_max_x, b_min_y, b_max_y) = doc.bounds();
+        let world_cx = (b_min_x + b_max_x) / 2.0 + app.canvas_pan.0;
+        let world_cy = (b_min_y + b_max_y) / 2.0 + app.canvas_pan.1;
+
+        let span_x = (b_max_x - b_min_x).max(300.0);
+        let span_y = (b_max_y - b_min_y).max(200.0);
+
+        // Fit whole board preserving ~2:1 terminal cell aspect ratio
+        let scale_x = (inner.width as f64 / span_x) * app.canvas_zoom;
+        let scale_y = (inner.height as f64 / span_y) * app.canvas_zoom;
+        let base_scale = scale_x.min(scale_y * 2.0).max(0.01);
+        let sx = base_scale;
+        let sy = base_scale * 0.52;
+
+        let proj_x = |wx: f64| -> i32 {
+            ((wx - world_cx) * sx + inner.width as f64 / 2.0).round() as i32
+        };
+        let proj_y = |wy: f64| -> i32 {
+            ((wy - world_cy) * sy + inner.height as f64 / 2.0).round() as i32
+        };
+
+        // Precompute projected virtual rectangles for every card
+        let mut card_rects: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(doc.nodes.len());
+        for n in &doc.nodes {
+            let x1 = proj_x(n.x as f64);
+            let y1 = proj_y(n.y as f64);
+            let raw_w = ((n.width.max(60) as f64) * sx).round() as i32;
+            let raw_h = ((n.height.max(40) as f64) * sy).round() as i32;
+            let w = if n.node_type == "group" {
+                raw_w.max(18)
+            } else {
+                raw_w.clamp(14, (inner.width as i32).saturating_sub(2).max(14))
+            };
+            let h = if n.node_type == "group" {
+                raw_h.max(6)
+            } else {
+                raw_h.clamp(4, (inner.height as i32).saturating_sub(2).max(4))
+            };
+            card_rects.push((x1, y1, w, h));
+        }
+
+        let node_by_id: HashMap<&str, usize> = doc
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+
+        let buf = f.buffer_mut();
+        let box_chars = app.config.border_style.table_chars();
+
+        // Layer 1: Group background frames
+        for (idx, n) in doc.nodes.iter().enumerate() {
+            if n.node_type != "group" {
+                continue;
+            }
+            let (rx, ry, rw, rh) = card_rects[idx];
+            let is_sel = idx == sel_idx;
+            let col = if is_sel {
+                app.theme.warning
+            } else {
+                canvas_obsidian_color(&app.theme, n.color.as_deref(), "group")
+            };
+            draw_clipped_box(
+                buf,
+                inner,
+                rx,
+                ry,
+                rw,
+                rh,
+                box_chars,
+                Style::default().fg(col).bg(app.theme.bg_panel),
+                Style::default().bg(app.theme.bg_panel),
+            );
+            put_clipped_str(
+                buf,
+                inner,
+                rx + 2,
+                ry,
+                (rw - 4).max(0) as u16,
+                &format!(" {} ", n.display_title()),
+                Style::default()
+                    .fg(col)
+                    .bg(app.theme.bg_panel)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+
+        // Layer 2: Crisp orthogonal routed edges with arrowheads & midpoint labels
+        let mut edge_grid = ConnectorGrid::new();
+        let mut edge_arrows: Vec<(i32, i32, char, Color)> = Vec::new();
+        let mut edge_labels: Vec<(i32, i32, String, Color)> = Vec::new();
+
+        for edge in &doc.edges {
+            let (Some(&fi), Some(&ti)) = (
+                node_by_id.get(edge.from_node.as_str()),
+                node_by_id.get(edge.to_node.as_str()),
+            ) else {
+                continue;
+            };
+            let touches_sel = fi == sel_idx || ti == sel_idx;
+            let col = if touches_sel {
+                app.theme.accent
+            } else {
+                app.theme.accent_secondary
+            };
+
+            let (fx, fy, fw, fh) = card_rects[fi];
+            let (tx, ty, tw, th) = card_rects[ti];
+
+            let from_side = edge.from_side.as_deref().unwrap_or("right");
+            let to_side = edge.to_side.as_deref().unwrap_or("left");
+
+            let (ax1, ay1) = rect_anchor(fx, fy, fw, fh, from_side);
+            let (ax2, ay2) = rect_anchor(tx, ty, tw, th, to_side);
+
+            let (ex1, ey1) = step_outward(ax1, ay1, from_side);
+            let (ex2, ey2) = step_outward(ax2, ay2, to_side);
+
+            if matches!(from_side, "left" | "right") {
+                let mid_x = (ex1 + ex2) / 2;
+                edge_grid.add_h_seg(ex1, mid_x, ey1, col);
+                edge_grid.add_v_seg(mid_x, ey1, ey2, col);
+                edge_grid.add_h_seg(mid_x, ex2, ey2, col);
+            } else {
+                let mid_y = (ey1 + ey2) / 2;
+                edge_grid.add_v_seg(ex1, ey1, mid_y, col);
+                edge_grid.add_h_seg(ex1, ex2, mid_y, col);
+                edge_grid.add_v_seg(ex2, mid_y, ey2, col);
+            }
+
+            let arrow = match to_side {
+                "left" => '▶',
+                "right" => '◀',
+                "top" => '▼',
+                "bottom" => '▲',
+                _ => '▶',
+            };
+            edge_arrows.push((ex2, ey2, arrow, col));
+
+            if let Some(lbl) = &edge.label {
+                let trimmed = lbl.trim();
+                if !trimmed.is_empty() {
+                    edge_labels.push(((ex1 + ex2) / 2, (ey1 + ey2) / 2, trimmed.to_string(), col));
+                }
+            }
+        }
+
+        edge_grid.render(buf, inner, 0, 0);
+        for (ex, ey, ch, col) in edge_arrows {
+            if ex >= 0 && ey >= 0 && (ex as u16) < inner.width && (ey as u16) < inner.height {
+                if let Some(cell) = buf.cell_mut((inner.x + ex as u16, inner.y + ey as u16)) {
+                    cell.set_char(ch)
+                        .set_style(Style::default().fg(col).add_modifier(Modifier::BOLD));
+                }
+            }
+        }
+
+        // Layer 2.5: Edge label pills rendered only if they fit cleanly in open space (never clipped by cards!)
+        let non_group_rects: Vec<(i32, i32, i32, i32)> = doc
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.node_type != "group")
+            .map(|(i, _)| card_rects[i])
+            .collect();
+
+        for (mx, my, lbl, col) in edge_labels {
+            let pill = format!(" {} ", truncate_chars(&lbl, 14));
+            let pw = UnicodeWidthStr::width(pill.as_str()) as i32;
+            let lx = mx - pw / 2;
+            let hits_card = non_group_rects.iter().any(|&(rx, ry, rw, rh)| {
+                my >= ry && my < ry + rh && lx < rx + rw && lx + pw > rx
+            });
+            if !hits_card {
+                put_clipped_str(
+                    buf,
+                    inner,
+                    lx,
+                    my,
+                    pw as u16,
+                    &pill,
+                    Style::default()
+                        .fg(col)
+                        .bg(app.theme.bg_panel)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+        }
+
+        // Layer 3: Crisp Unicode Box-Drawn Cards with wrapped, cleanly clipped text!
+        for (idx, n) in doc.nodes.iter().enumerate() {
+            if n.node_type == "group" {
+                continue;
+            }
+            let (rx, ry, rw, rh) = card_rects[idx];
+            if rx + rw <= 0 || rx >= inner.width as i32 || ry + rh <= 0 || ry >= inner.height as i32 {
+                continue;
+            }
+
+            let is_sel = idx == sel_idx;
+            let is_link_src = app.canvas_link_source == Some(idx);
+            let card_col = if is_link_src {
+                app.theme.success
+            } else if is_sel {
+                app.theme.warning
+            } else {
+                canvas_obsidian_color(&app.theme, n.color.as_deref(), &n.node_type)
+            };
+
+            let fill_bg = if is_sel {
+                app.theme.bg_selection
+            } else {
+                app.theme.bg_elevated
+            };
+            let border_st = Style::default()
+                .fg(card_col)
+                .bg(fill_bg)
+                .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() });
+            let fill_st = Style::default().fg(app.theme.fg).bg(fill_bg);
+
+            draw_clipped_box(buf, inner, rx, ry, rw, rh, box_chars, border_st, fill_st);
+
+            // Register exact visible click rect
+            let vx1 = rx.max(0) as u16;
+            let vy1 = ry.max(0) as u16;
+            let vx2 = (rx + rw).min(inner.width as i32).max(0) as u16;
+            let vy2 = (ry + rh).min(inner.height as i32).max(0) as u16;
+            if vx2 > vx1 && vy2 > vy1 {
+                app.register_click_region(
+                    Rect::new(inner.x + vx1, inner.y + vy1, vx2 - vx1, vy2 - vy1),
+                    ClickTarget::SelectCanvasNode(idx),
+                );
+            }
+
+            // Card title header
+            let icon = match n.node_type.as_str() {
+                "file" => "◈ ",
+                "link" => "⌘ ",
+                _ => "▤ ",
+            };
+            let inner_w = (rw - 2).max(1) as usize;
+            let title_text = truncate_chars(&format!("{}{}", icon, n.display_title()), inner_w);
+            put_clipped_str(
+                buf,
+                inner,
+                rx + 1,
+                ry + 1,
+                inner_w as u16,
+                &title_text,
+                Style::default()
+                    .fg(card_col)
+                    .bg(fill_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+
+            // Body lines clipped strictly inside card bounds
+            let body = canvas_preview_body(n, app);
+            if rh >= 5 && !body.is_empty() {
+                // Subtle horizontal divider under title
+                for dx in 1..(rw - 1) {
+                    let px = rx + dx;
+                    let py = ry + 2;
+                    if px >= 0
+                        && py >= 0
+                        && (px as u16) < inner.width
+                        && (py as u16) < inner.height
+                    {
+                        if let Some(cell) = buf.cell_mut((inner.x + px as u16, inner.y + py as u16)) {
+                            cell.set_char('─')
+                                .set_style(Style::default().fg(app.theme.border).bg(fill_bg));
+                        }
+                    }
+                }
+                let max_body_rows = (rh - 4).max(0) as usize;
+                let wrapped = wrap_lines(&body, inner_w, max_body_rows);
+                for (row_off, line) in wrapped.into_iter().enumerate() {
+                    put_clipped_str(
+                        buf,
+                        inner,
+                        rx + 1,
+                        ry + 3 + row_off as i32,
+                        inner_w as u16,
+                        &line,
+                        Style::default().fg(app.theme.fg_dim).bg(fill_bg),
+                    );
+                }
+            } else if rh >= 4 && !body.is_empty() {
+                let first = truncate_chars(&body[0], inner_w);
+                put_clipped_str(
+                    buf,
+                    inner,
+                    rx + 1,
+                    ry + 2,
+                    inner_w as u16,
+                    &first,
+                    Style::default().fg(app.theme.fg_dim).bg(fill_bg),
+                );
+            }
+        }
+    }
+
+    // Right Card Inspector
+    let mut lines = Vec::new();
+    if let Some(node) = doc.nodes.get(sel_idx) {
+        lines.push(Line::from(Span::styled(
+            format!(" [{}] {}", node.node_type.to_uppercase(), node.display_title()),
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(" Pos: ({}, {})  {}×{}", node.x, node.y, node.width, node.height),
+            Style::default().fg(app.theme.fg_muted),
+        )));
+        lines.push(Line::from(""));
+        if let Some(txt) = &node.text {
+            for l in txt.lines() {
+                lines.push(Line::from(Span::styled(
+                    format!(" {}", l),
+                    Style::default().fg(app.theme.fg),
+                )));
+            }
+        }
+        if let Some(file) = &node.file {
+            lines.push(Line::from(Span::styled(
+                format!(" Linked File: {}", file),
+                Style::default().fg(app.theme.wikilink),
+            )));
+            lines.push(Line::from(Span::styled(
+                " Press Enter (or click again) to open!",
+                Style::default().fg(app.theme.success),
+            )));
+        }
+        if let Some(url) = &node.url {
+            lines.push(Line::from(Span::styled(
+                format!(" URL: {}", url),
+                Style::default().fg(app.theme.wikilink),
+            )));
+        }
+
+        // Show edges connected to this card
+        let connected: Vec<String> = doc
+            .edges
+            .iter()
+            .filter_map(|e| {
+                if e.from_node == node.id {
+                    let target = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == e.to_node)
+                        .map(|n| n.display_title())
+                        .unwrap_or_else(|| e.to_node.clone());
+                    let lbl = e
+                        .label
+                        .as_deref()
+                        .map(|l| format!(" ({})", l))
+                        .unwrap_or_default();
+                    Some(format!("   → {}{}", target, lbl))
+                } else if e.to_node == node.id {
+                    let src = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == e.from_node)
+                        .map(|n| n.display_title())
+                        .unwrap_or_else(|| e.from_node.clone());
+                    let lbl = e
+                        .label
+                        .as_deref()
+                        .map(|l| format!(" ({})", l))
+                        .unwrap_or_default();
+                    Some(format!("   ← {}{}", src, lbl))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if !connected.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " Connections:",
+                Style::default()
+                    .fg(app.theme.fg_dim)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for c in connected {
+                lines.push(Line::from(Span::styled(
+                    c,
+                    Style::default().fg(app.theme.accent_secondary),
+                )));
+            }
+        }
+    }
+    let inspector = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(app.theme.border_style(false))
+                .style(Style::default().bg(app.theme.bg_panel))
+                .title(Span::styled(" Card Inspector ", app.theme.title_style(false))),
+        );
+    f.render_widget(inspector, chunks[1]);
+}
+
+fn canvas_preview_body(n: &CanvasNode, app: &App) -> Vec<String> {
+    if n.node_type == "file" {
+        if let Some(f) = &n.file {
+            if let Some(resolved) = app.vault.resolve_link_target(f) {
+                if let Some(note) = app.vault.notes.get(&resolved) {
+                    let mut out = Vec::new();
+                    if !note.tags.is_empty() {
+                        out.push(format!("#{}", note.tags.join(" #")));
+                    }
+                    out.push(format!("{} words · {} links", note.word_count, note.wikilinks.len()));
+                    return out;
+                }
+            }
+        }
+    }
+    n.body_lines()
+}
+
+fn rect_anchor(x: i32, y: i32, w: i32, h: i32, side: &str) -> (i32, i32) {
+    match side {
+        "top" => (x + w / 2, y),
+        "bottom" => (x + w / 2, y + h - 1),
+        "left" => (x, y + h / 2),
+        _ => (x + w - 1, y + h / 2),
+    }
+}
+
+fn step_outward(x: i32, y: i32, side: &str) -> (i32, i32) {
+    match side {
+        "top" => (x, y - 1),
+        "bottom" => (x, y + 1),
+        "left" => (x - 1, y),
+        _ => (x + 1, y),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_clipped_box(
+    buf: &mut Buffer,
+    inner: Rect,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    chars: crate::theme::TableBoxChars,
+    border_style: Style,
+    fill_style: Style,
+) {
+    let view_w = inner.width as i32;
+    let view_h = inner.height as i32;
+    for dy in 0..rh {
+        let py = ry + dy;
+        if py < 0 || py >= view_h {
+            continue;
+        }
+        for dx in 0..rw {
+            let px = rx + dx;
+            if px < 0 || px >= view_w {
+                continue;
+            }
+            let (ch, st) = if dy == 0 {
+                if dx == 0 {
+                    (chars.top_left, border_style)
+                } else if dx == rw - 1 {
+                    (chars.top_right, border_style)
+                } else {
+                    (chars.horiz, border_style)
+                }
+            } else if dy == rh - 1 {
+                if dx == 0 {
+                    (chars.bot_left, border_style)
+                } else if dx == rw - 1 {
+                    (chars.bot_right, border_style)
+                } else {
+                    (chars.horiz, border_style)
+                }
+            } else if dx == 0 || dx == rw - 1 {
+                (chars.vert, border_style)
+            } else {
+                (' ', fill_style)
+            };
+            if let Some(cell) = buf.cell_mut((inner.x + px as u16, inner.y + py as u16)) {
+                cell.set_char(ch).set_style(st);
+            }
+        }
+    }
+}
+
+fn put_clipped_str(
+    buf: &mut Buffer,
+    inner: Rect,
+    start_rx: i32,
+    ry: i32,
+    max_width: u16,
+    text: &str,
+    style: Style,
+) {
+    if ry < 0 || ry >= inner.height as i32 || max_width == 0 {
+        return;
+    }
+    let view_w = inner.width as i32;
+    let mut col = 0i32;
+    for ch in text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1) as i32;
+        if col + cw > max_width as i32 {
+            break;
+        }
+        let rx = start_rx + col;
+        if rx >= 0 && rx < view_w {
+            if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                cell.set_char(ch).set_style(style);
+            }
+        }
+        col += cw;
+    }
+}
+
+fn wrap_lines(lines: &[String], max_w: usize, max_rows: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if max_w == 0 || max_rows == 0 {
+        return out;
+    }
+    for raw in lines {
+        let mut current = String::new();
+        for word in raw.split_whitespace() {
+            if current.is_empty() {
+                current = truncate_chars(word, max_w);
+            } else if current.chars().count() + 1 + word.chars().count() <= max_w {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                out.push(current);
+                if out.len() >= max_rows {
+                    return out;
+                }
+                current = truncate_chars(word, max_w);
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+            if out.len() >= max_rows {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else if max_chars == 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = chars[..max_chars - 1].iter().collect();
+        out.push('…');
+        out
+    }
+}

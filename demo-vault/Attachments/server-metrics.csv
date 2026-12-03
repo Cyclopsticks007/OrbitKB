@@ -1,0 +1,4 @@
+Region,Endpoint,RequestsPerSec,P95_ms,Availability
+us-west,ssh-gateway,1420,6.4,99.99%
+us-east,cf-tunnel-dl,890,11.2,99.98%
+eu-central,vault-sync,640,14.8,99.97%

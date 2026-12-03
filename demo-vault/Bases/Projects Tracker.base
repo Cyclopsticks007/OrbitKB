@@ -1,0 +1,46 @@
+filters:
+  and:
+    - file.hasTag("project")
+
+formulas:
+  monthly_burn: "(budget / months).toFixed(2)"
+
+properties:
+  status:
+    displayName: "Status"
+  priority:
+    displayName: "Priority"
+  budget:
+    displayName: "Budget ($)"
+  formula.monthly_burn:
+    displayName: "$ / Month"
+
+views:
+  - type: table
+    name: "Projects Table"
+    groupBy:
+      property: status
+      direction: ASC
+    order:
+      - file.name
+      - status
+      - priority
+      - budget
+      - formula.monthly_burn
+    summaries:
+      budget: Sum
+  - type: kanban
+    name: "Kanban Board"
+    groupBy:
+      property: status
+      direction: ASC
+    order:
+      - file.name
+      - formula.monthly_burn
+  - type: cards
+    name: "Project Cards"
+    order:
+      - file.name
+      - status
+      - budget
+      - formula.monthly_burn

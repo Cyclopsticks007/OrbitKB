@@ -1,0 +1,29 @@
+# Rust build outputs & local release artifacts
+/target
+/dist
+*.tar.gz
+*.zip
+Cargo.lock.bak
+
+# OS & editor files
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+*.iml
+
+# Secrets, environment files & tunnel credentials
+.env
+.env.*
+*.pem
+*.key
+cloudflared*.json
+
+# Local runtime vault metadata & Obsidian workspace state
+.orbit-kb/
+demo-vault/.orbit-kb/
+.obsidian/workspace*.json
