@@ -160,6 +160,8 @@ pub struct VaultIndex {
     pub backlinks: HashMap<String, Vec<BacklinkHit>>,
     /// Tag name -> list of note `rel_path`s
     pub tag_index: BTreeMap<String, Vec<String>>,
+    /// All non-hidden directory relative paths (including empty folders!)
+    pub directories: BTreeSet<String>,
     /// Expanded directory relative paths
     pub expanded_dirs: HashSet<String>,
 }
@@ -181,6 +183,7 @@ impl VaultIndex {
             link_lookup: HashMap::new(),
             backlinks: HashMap::new(),
             tag_index: BTreeMap::new(),
+            directories: BTreeSet::new(),
             expanded_dirs: HashSet::new(),
         };
 
@@ -204,6 +207,7 @@ impl VaultIndex {
         self.link_lookup.clear();
         self.backlinks.clear();
         self.tag_index.clear();
+        self.directories.clear();
 
         for entry in WalkDir::new(&self.root)
             .follow_links(false)
@@ -214,6 +218,17 @@ impl VaultIndex {
                 Ok(e) => e,
                 Err(_) => continue,
             };
+            if entry.file_type().is_dir() {
+                if entry.path() != self.root {
+                    if let Ok(rel) = entry.path().strip_prefix(&self.root) {
+                        let rel_dir = normalize_rel_path(rel);
+                        if !rel_dir.is_empty() {
+                            self.directories.insert(rel_dir);
+                        }
+                    }
+                }
+                continue;
+            }
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -430,6 +445,16 @@ impl VaultIndex {
 
     pub fn all_directories(&self) -> BTreeSet<String> {
         let mut dirs = BTreeSet::new();
+        for d in &self.directories {
+            let mut accum = String::new();
+            for p in d.split('/') {
+                if !accum.is_empty() {
+                    accum.push('/');
+                }
+                accum.push_str(p);
+                dirs.insert(accum.clone());
+            }
+        }
         for f in &self.files {
             if !f.folder.is_empty() {
                 let parts: Vec<&str> = f.folder.split('/').collect();
@@ -575,6 +600,22 @@ impl VaultIndex {
                 accum.push_str(p);
                 self.expanded_dirs.insert(accum.clone());
             }
+        }
+        self.rescan()?;
+        Ok(clean_rel)
+    }
+
+    pub fn create_dir(&mut self, rel_dir: &str) -> Result<String> {
+        let clean_rel = sanitize_rel_path(rel_dir)?;
+        let abs = self.root.join(&clean_rel);
+        fs::create_dir_all(&abs)?;
+        let mut accum = String::new();
+        for p in clean_rel.split('/') {
+            if !accum.is_empty() {
+                accum.push('/');
+            }
+            accum.push_str(p);
+            self.expanded_dirs.insert(accum.clone());
         }
         self.rescan()?;
         Ok(clean_rel)

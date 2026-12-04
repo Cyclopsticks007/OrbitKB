@@ -120,6 +120,7 @@ pub enum ModalOverlay {
 #[derive(Debug, Clone)]
 pub enum InputAction {
     NewNote,
+    NewFolder,
     NewBase,
     NewCanvas,
     RenameFile(String),
@@ -798,12 +799,55 @@ impl App {
         }
         if let Ok(raw) = std::fs::read_to_string(&vf.abs_path) {
             self.active_file = Some(rel.clone());
-            self.editor = Some(TextEditor::new(rel.clone(), &raw, self.config.vim_mode));
-            self.tab = ActiveTab::Note;
+            let mut ed = TextEditor::new(rel.clone(), &raw, self.config.vim_mode);
+            // When editing from 1 Vault, keep Explorer on the left and open Editor in the right pane!
+            if self.tab == ActiveTab::Vault {
+                ed.split_preview = false;
+            } else {
+                self.tab = ActiveTab::Note;
+            }
+            self.editor = Some(ed);
             self.status_msg = format!(
-                "Editing {} — Ctrl+S save, Ctrl+T format tables, Ctrl+P toggle split preview, Esc exit",
+                "Editing {} — Ctrl+S save · Ctrl+T format tables · Ctrl+P split · Esc return to Explorer",
                 rel
             );
+        }
+    }
+
+    pub fn start_editing_new_note(&mut self, rel: String) {
+        self.start_builtin_editor(Some(rel));
+        if let Some(ed) = &mut self.editor {
+            ed.cursor_row = ed.lines.len().saturating_sub(1);
+            ed.cursor_col = ed.line_char_len(ed.cursor_row);
+            ed.mode = EditorMode::Insert;
+        }
+    }
+
+    /// Return the currently selected folder prefix (`"Projects/"` or `""` for vault root).
+    pub fn selected_tree_folder(&self) -> String {
+        if self.tab == ActiveTab::Vault {
+            let rows = self.vault.build_tree_rows(&self.tree_filter);
+            if let Some(row) = rows.get(self.tree_cursor) {
+                if row.is_dir {
+                    return format!("{}/", row.rel_path.trim_matches('/'));
+                } else if let Some((folder, _)) = row.rel_path.rsplit_once('/') {
+                    return format!("{}/", folder.trim_matches('/'));
+                } else {
+                    return String::new();
+                }
+            }
+        }
+        self.active_file
+            .as_ref()
+            .and_then(|r| r.rsplit_once('/'))
+            .map(|(f, _)| format!("{}/", f.trim_matches('/')))
+            .unwrap_or_default()
+    }
+
+    pub fn select_tree_path(&mut self, rel_path: &str) {
+        let rows = self.vault.build_tree_rows(&self.tree_filter);
+        if let Some(pos) = rows.iter().position(|r| r.rel_path == rel_path) {
+            self.tree_cursor = pos;
         }
     }
 
@@ -878,8 +922,8 @@ impl App {
             return;
         }
 
-        // 2. Dispatch Active Text Editor if open in Note tab
-        if self.tab == ActiveTab::Note && self.editor.is_some() {
+        // 2. Dispatch Active Text Editor if open (works in right pane of 1 Vault OR in 2 Note!)
+        if matches!(self.tab, ActiveTab::Vault | ActiveTab::Note) && self.editor.is_some() {
             self.handle_editor_key(key);
             return;
         }
@@ -1073,6 +1117,8 @@ impl App {
                             .saturating_sub(1);
                         self.tree_cursor = (self.tree_cursor + 1).min(max);
                         self.preview_selected_tree_row();
+                    } else if let Some(ed) = &mut self.editor {
+                        ed.move_down(3);
                     } else {
                         self.preview_scroll = self.preview_scroll.saturating_add(3);
                     }
@@ -1100,6 +1146,8 @@ impl App {
                     if mouse.column < (area_width * 32 / 100) {
                         self.tree_cursor = self.tree_cursor.saturating_sub(1);
                         self.preview_selected_tree_row();
+                    } else if let Some(ed) = &mut self.editor {
+                        ed.move_up(3);
                     } else {
                         self.preview_scroll = self.preview_scroll.saturating_sub(3);
                     }
@@ -1152,6 +1200,10 @@ impl App {
                 self.open_file_and_switch_tab(&rel, true);
             }
             ClickTarget::TreeRow(idx) => {
+                // If user clicks Explorer on the left while editing on the right, save & return cleanly!
+                if self.editor.is_some() {
+                    self.close_editor();
+                }
                 let rows = self.vault.build_tree_rows(&self.tree_filter);
                 if let Some(row) = rows.get(idx) {
                     let already_selected = self.tree_cursor == idx;
@@ -1376,19 +1428,34 @@ impl App {
             KeyCode::Char('n') => {
                 self.open_new_note_dialog();
             }
+            KeyCode::Char('N') => {
+                self.open_new_folder_dialog();
+            }
             KeyCode::Char('B') => {
+                let prefix = self.selected_tree_folder();
+                let default_val = if prefix.is_empty() {
+                    "Bases/".to_string()
+                } else {
+                    prefix
+                };
                 self.modal = ModalOverlay::InputDialog {
                     title: "New Obsidian .base Database".to_string(),
-                    prompt: "Path (e.g. Bases/Tasks.base):".to_string(),
-                    value: "Bases/New View.base".to_string(),
+                    prompt: "Type path (e.g. Tasks — .base added automatically):".to_string(),
+                    value: default_val,
                     action: InputAction::NewBase,
                 };
             }
             KeyCode::Char('C') => {
+                let prefix = self.selected_tree_folder();
+                let default_val = if prefix.is_empty() {
+                    "Canvases/".to_string()
+                } else {
+                    prefix
+                };
                 self.modal = ModalOverlay::InputDialog {
                     title: "New Obsidian .canvas Board".to_string(),
-                    prompt: "Path (e.g. Canvases/Brainstorm.canvas):".to_string(),
-                    value: "Canvases/New Board.canvas".to_string(),
+                    prompt: "Type path (e.g. Brainstorm — .canvas added automatically):".to_string(),
+                    value: default_val,
                     action: InputAction::NewCanvas,
                 };
             }
@@ -2695,17 +2762,41 @@ impl App {
     }
 
     fn open_new_note_dialog(&mut self) {
-        let prefix = self
-            .active_file
-            .as_ref()
-            .and_then(|r| r.rsplit_once('/'))
-            .map(|(f, _)| format!("{}/", f))
-            .unwrap_or_default();
+        let prefix = self.selected_tree_folder();
+        let (title, prompt) = if prefix.is_empty() {
+            (
+                "Create New Note (Vault Root)".to_string(),
+                "Type note name or Folder/Name (.md added automatically):".to_string(),
+            )
+        } else {
+            (
+                format!("Create New Note in {}", prefix),
+                format!(
+                    "Type filename inside {} (.md added automatically):",
+                    prefix
+                ),
+            )
+        };
         self.modal = ModalOverlay::InputDialog {
-            title: "Create New Markdown Note".to_string(),
-            prompt: "Note path (e.g. Projects/Architecture.md):".to_string(),
-            value: format!("{}Untitled.md", prefix),
+            title,
+            prompt,
+            value: prefix,
             action: InputAction::NewNote,
+        };
+    }
+
+    fn open_new_folder_dialog(&mut self) {
+        let prefix = self.selected_tree_folder();
+        let title = if prefix.is_empty() {
+            "Create New Folder".to_string()
+        } else {
+            format!("Create New Subfolder in {}", prefix)
+        };
+        self.modal = ModalOverlay::InputDialog {
+            title,
+            prompt: "Folder path (e.g. Projects/Specs):".to_string(),
+            value: prefix,
+            action: InputAction::NewFolder,
         };
     }
 
@@ -3259,10 +3350,15 @@ impl App {
         }
         match action {
             InputAction::NewNote => {
-                let path = if val.ends_with(".md") {
-                    val.to_string()
+                let cleaned = val.trim_end_matches('/');
+                if cleaned.is_empty() {
+                    self.status_msg = "Please enter a note filename.".to_string();
+                    return;
+                }
+                let path = if cleaned.ends_with(".md") {
+                    cleaned.to_string()
                 } else {
-                    format!("{}.md", val)
+                    format!("{}.md", cleaned)
                 };
                 let stem = std::path::Path::new(&path)
                     .file_stem()
@@ -3275,10 +3371,28 @@ impl App {
                 );
                 match self.vault.create_file(&path, &tpl) {
                     Ok(rel) => {
-                        self.open_file_and_switch_tab(&rel, true);
-                        self.start_builtin_editor(Some(rel));
+                        self.load_file(&rel, true);
+                        self.select_tree_path(&rel);
+                        // Stay on 1 Vault so the editor opens in the right-hand pane next to your folders!
+                        self.start_editing_new_note(rel.clone());
+                        self.status_msg = format!(
+                            "✦ Created '{}' — editing in right pane (Ctrl+S save · Esc return to Explorer)",
+                            rel
+                        );
                     }
                     Err(e) => self.status_msg = format!("Create error: {}", e),
+                }
+            }
+            InputAction::NewFolder => {
+                match self.vault.create_dir(val) {
+                    Ok(rel_dir) => {
+                        self.select_tree_path(&rel_dir);
+                        self.status_msg = format!(
+                            "✦ Created folder '{}' — press [n] to create a note inside!",
+                            rel_dir
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Folder create error: {}", e),
                 }
             }
             InputAction::NewBase => {
@@ -3493,6 +3607,13 @@ views:
                     self.open_new_note_dialog();
                 } else {
                     self.complete_input_action(InputAction::NewNote, arg);
+                }
+            }
+            "mkdir" | "folder" | "new-folder" => {
+                if arg.is_empty() {
+                    self.open_new_folder_dialog();
+                } else {
+                    self.complete_input_action(InputAction::NewFolder, arg);
                 }
             }
             "daily" => {

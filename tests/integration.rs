@@ -115,7 +115,27 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
     app.modal = orbit_kb::app::ModalOverlay::None;
 
-    // Also test built-in Split Editor rendering
+    // Also test right-pane inline Editor in 1 Vault AND creating a folder + new note inside it!
+    app.tab = ActiveTab::Vault;
+    let created_dir = app.vault.create_dir("Projects/Specs").expect("create dir");
+    assert_eq!(created_dir, "Projects/Specs");
+    app.select_tree_path("Projects/Specs");
+    assert_eq!(app.selected_tree_folder(), "Projects/Specs/");
+    app.execute_colon_command(":new Projects/Specs/API Design");
+    assert_eq!(app.tab, ActiveTab::Vault);
+    assert!(app.editor.is_some());
+    assert_eq!(
+        app.editor.as_ref().unwrap().rel_path,
+        "Projects/Specs/API Design.md"
+    );
+    assert_eq!(
+        app.editor.as_ref().unwrap().mode,
+        orbit_kb::editor::EditorMode::Insert
+    );
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    // Also test built-in Split Editor rendering in 2 Note
+    app.tab = ActiveTab::Note;
     app.start_builtin_editor(Some("Welcome to Orbit KB.md".to_string()));
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
 

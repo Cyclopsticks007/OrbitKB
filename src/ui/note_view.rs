@@ -252,7 +252,7 @@ fn wrap_annotated_lines(lines: Vec<AnnotatedLine>, max_width: usize) -> Vec<Anno
     out
 }
 
-fn draw_editor_mode(f: &mut Frame, area: Rect, app: &App, ed: &crate::editor::TextEditor) {
+pub fn draw_editor_mode(f: &mut Frame, area: Rect, app: &App, ed: &crate::editor::TextEditor) {
     let chunks = if ed.split_preview && area.width >= 100 && ed.rel_path.ends_with(".md") {
         Layout::default()
             .direction(Direction::Horizontal)

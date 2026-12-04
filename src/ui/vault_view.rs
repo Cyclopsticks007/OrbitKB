@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ClickTarget};
-use crate::ui::note_view::{render_box_table, render_clickable_document};
+use crate::ui::note_view::{draw_editor_mode, render_box_table, render_clickable_document};
 use crate::vault::FileKind;
 use crate::vault::preview::{
     FilePreview, format_human_size, load_non_md_preview, render_binary_inspector_lines,
@@ -80,14 +80,15 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
         list_state.select(Some(app.tree_cursor.min(rows.len() - 1)));
     }
 
+    let tree_focused = app.editor.is_none();
     let tree_block = Block::default()
         .borders(Borders::ALL)
         .border_type(border_type)
-        .border_style(app.theme.border_style(true))
+        .border_style(app.theme.border_style(tree_focused))
         .style(Style::default().bg(app.theme.bg_panel))
         .title(Span::styled(
             format!(" {} Explorer ({} files){} ", icons.orbit_logo, app.vault.files.len(), filter_badge),
-            app.theme.title_style(true),
+            app.theme.title_style(tree_focused),
         ));
     let tree_inner = tree_block.inner(left_split[0]);
 
@@ -152,7 +153,7 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(Span::styled(
-            " [n]Note [B]Base [C]Canvas [d]Download [u]Fetch",
+            " [n]Note [N]Folder [e]Edit [r]Ren [x]Trash",
             Style::default().fg(app.theme.fg_muted),
         )),
     ];
@@ -166,8 +167,12 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
     );
     f.render_widget(stats_box, left_split[1]);
 
-    // Right Pane: Rich Multi-Format Preview!
-    draw_vault_right_preview(f, chunks[1], app);
+    // Right Pane: Inline Editor when editing, otherwise Rich Multi-Format Preview!
+    if let Some(ed) = &app.editor {
+        draw_editor_mode(f, chunks[1], app, ed);
+    } else {
+        draw_vault_right_preview(f, chunks[1], app);
+    }
 }
 
 fn draw_vault_right_preview(f: &mut Frame, area: Rect, app: &App) {

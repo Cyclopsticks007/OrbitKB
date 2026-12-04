@@ -565,6 +565,10 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
                         .to_string(),
             };
         }
+        "vault-edit" => {
+            app.tab = ActiveTab::Vault;
+            app.start_builtin_editor(Some("Welcome to Orbit KB.md".to_string()));
+        }
         _ => app.tab = ActiveTab::Vault,
     }
 
