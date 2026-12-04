@@ -109,6 +109,12 @@ pub enum ModalOverlay {
         typing_path: bool,
         is_first_run: bool,
     },
+    UpdateDialog {
+        current: String,
+        latest: String,
+        release_url: String,
+        release_notes: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -408,17 +414,63 @@ impl App {
                 TransferEvent::FetchError { url, error } => {
                     self.status_msg = format!("Fetch failed for {}: {}", url, error);
                 }
-                TransferEvent::UpdateCheckResult(status) => {
-                    self.status_msg = format!("Updater: {}", status.summary());
+                TransferEvent::UpdateCheckResult { status, is_startup } => {
+                    if let UpdateStatus::Available {
+                        ref latest,
+                        ref url,
+                        ref notes,
+                    } = status
+                    {
+                        self.status_msg = format!(
+                            "✦ Orbit KB v{} available! Press [u] or open Settings to update.",
+                            latest
+                        );
+                        if matches!(self.modal, ModalOverlay::None) {
+                            self.modal = ModalOverlay::UpdateDialog {
+                                current: crate::update::CURRENT_VERSION.to_string(),
+                                latest: latest.clone(),
+                                release_url: url.clone(),
+                                release_notes: notes.clone(),
+                            };
+                        }
+                    } else if !is_startup {
+                        self.status_msg = format!("Updater: {}", status.summary());
+                    }
                     self.update_status = status;
                 }
             }
         }
     }
 
+    pub fn spawn_startup_update_check(&mut self) {
+        if !self.config.auto_check_updates {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        let repo = self.config.effective_update_repo();
+        let tx = self.transfer_reg.event_tx.clone();
+        tokio::spawn(async move {
+            let res = check_latest_release(&repo).await;
+            let _ = tx.send(TransferEvent::UpdateCheckResult {
+                status: res,
+                is_startup: true,
+            });
+        });
+    }
+
     pub fn trigger_update_action(&mut self) {
-        if matches!(self.update_status, UpdateStatus::Available { .. }) {
-            self.pending_self_update = true;
+        if let UpdateStatus::Available {
+            latest,
+            url,
+            notes,
+        } = &self.update_status
+        {
+            self.modal = ModalOverlay::UpdateDialog {
+                current: crate::update::CURRENT_VERSION.to_string(),
+                latest: latest.clone(),
+                release_url: url.clone(),
+                release_notes: notes.clone(),
+            };
             return;
         }
         self.update_status = UpdateStatus::Checking;
@@ -427,7 +479,10 @@ impl App {
         let tx = self.transfer_reg.event_tx.clone();
         tokio::spawn(async move {
             let res = check_latest_release(&repo).await;
-            let _ = tx.send(TransferEvent::UpdateCheckResult(res));
+            let _ = tx.send(TransferEvent::UpdateCheckResult {
+                status: res,
+                is_startup: false,
+            });
         });
     }
 
@@ -2548,7 +2603,7 @@ impl App {
     }
 
     fn handle_settings_tab_key(&mut self, key: KeyEvent) {
-        const TOTAL_SETTINGS: usize = 10;
+        const TOTAL_SETTINGS: usize = 11;
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.settings_cursor = (self.settings_cursor + 1) % TOTAL_SETTINGS;
@@ -2627,6 +2682,13 @@ impl App {
                     value: self.config.attachments_folder.clone(),
                     action: InputAction::SetAttachmentsFolder,
                 };
+            }
+            10 => {
+                self.config.auto_check_updates = !self.config.auto_check_updates;
+                let mut global = AppConfig::load_global();
+                global.auto_check_updates = self.config.auto_check_updates;
+                let _ = global.save_global();
+                let _ = self.config.save_to_vault(&self.vault.root);
             }
             _ => {}
         }
@@ -3108,6 +3170,41 @@ impl App {
                     }
                 }
             }
+            ModalOverlay::UpdateDialog {
+                current,
+                latest,
+                release_url,
+                release_notes,
+            } => match key.code {
+                KeyCode::Enter | KeyCode::Char('u') | KeyCode::Char('U') => {
+                    self.pending_self_update = true;
+                    self.status_msg = format!("Updating Orbit KB v{} → v{}...", current, latest);
+                }
+                KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('q') => {
+                    self.status_msg = format!(
+                        "Skipped v{} for now — press [5] then [U] anytime to update.",
+                        latest
+                    );
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.config.auto_check_updates = false;
+                    let mut global = AppConfig::load_global();
+                    global.auto_check_updates = false;
+                    let _ = global.save_global();
+                    let _ = self.config.save_to_vault(&self.vault.root);
+                    self.status_msg =
+                        "Disabled auto update checks on launch (re-enable anytime in 5 Settings)."
+                            .to_string();
+                }
+                _ => {
+                    self.modal = ModalOverlay::UpdateDialog {
+                        current,
+                        latest,
+                        release_url,
+                        release_notes,
+                    };
+                }
+            },
         }
     }
 

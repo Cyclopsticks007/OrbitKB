@@ -103,8 +103,15 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     app.refresh_mindmap_and_graph();
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
 
-    // Exercise first-run Vault Picker modal rendering
+    // Exercise first-run Vault Picker & Startup Update Dialog modal rendering
     app.open_vault_picker(true);
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    app.modal = orbit_kb::app::ModalOverlay::UpdateDialog {
+        current: "0.4.0".to_string(),
+        latest: "0.5.0".to_string(),
+        release_url: "https://github.com/Cyclopsticks007/OrbitKB/releases/tag/v0.5.0".to_string(),
+        release_notes: "- Cross-platform Windows & Linux support\n- Startup update dialog".to_string(),
+    };
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
     app.modal = orbit_kb::app::ModalOverlay::None;
 

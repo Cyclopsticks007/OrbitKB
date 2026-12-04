@@ -38,6 +38,10 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
             "Attachments Folder",
             app.config.attachments_folder.clone(),
         ),
+        (
+            "Auto-Check Updates on Launch",
+            bool_pill(app.config.auto_check_updates),
+        ),
     ];
 
     let items: Vec<ListItem> = entries

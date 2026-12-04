@@ -750,6 +750,123 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
             )));
             f.render_widget(footer, v_chunks[3]);
         }
+        ModalOverlay::UpdateDialog {
+            current,
+            latest,
+            release_url,
+            release_notes,
+        } => {
+            let rect = centered_rect(72, 58, area);
+            f.render_widget(Clear, rect);
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(Style::default().fg(app.theme.warning))
+                .style(Style::default().bg(app.theme.bg_elevated))
+                .title(Span::styled(
+                    " ✦ Orbit KB Update Available ",
+                    Style::default()
+                        .fg(app.theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            let inner = outer.inner(rect);
+            f.render_widget(outer, rect);
+
+            let v_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Min(4),
+                    Constraint::Length(3),
+                ])
+                .split(inner);
+
+            let header = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled("  Version:  ", Style::default().fg(app.theme.fg_muted)),
+                    Span::styled(
+                        format!("v{}", current),
+                        Style::default().fg(app.theme.fg_dim),
+                    ),
+                    Span::styled("  →  ", Style::default().fg(app.theme.warning)),
+                    Span::styled(
+                        format!("v{}", latest),
+                        Style::default()
+                            .fg(app.theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("  Release:  ", Style::default().fg(app.theme.fg_muted)),
+                    Span::styled(
+                        release_url.clone(),
+                        Style::default()
+                            .fg(app.theme.wikilink)
+                            .add_modifier(Modifier::UNDERLINED),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    "  Verified via HTTPS + SHA-256 checksum before replacing binary.",
+                    Style::default().fg(app.theme.fg_muted),
+                )),
+            ]);
+            f.render_widget(header, v_chunks[0]);
+
+            let mut note_lines: Vec<Line<'static>> = Vec::new();
+            if release_notes.trim().is_empty() {
+                note_lines.push(Line::from(Span::styled(
+                    "  A newer release of Orbit KB is ready to install.",
+                    Style::default().fg(app.theme.fg),
+                )));
+            } else {
+                for l in release_notes.lines().take(12) {
+                    note_lines.push(Line::from(Span::styled(
+                        format!("  {}", l),
+                        Style::default().fg(app.theme.fg),
+                    )));
+                }
+            }
+            let notes_box = Paragraph::new(note_lines)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(Style::default().fg(app.theme.border))
+                        .style(Style::default().bg(app.theme.bg_panel))
+                        .title(" What's New "),
+                );
+            f.render_widget(notes_box, v_chunks[1]);
+
+            let actions = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        " [Enter / u] Update Now ",
+                        Style::default()
+                            .fg(app.theme.bg)
+                            .bg(app.theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw("   "),
+                    Span::styled(
+                        " [s / Esc] Later ",
+                        Style::default()
+                            .fg(app.theme.fg)
+                            .bg(app.theme.bg_selection),
+                    ),
+                    Span::raw("   "),
+                    Span::styled(
+                        " [d] Disable Auto-Check ",
+                        Style::default()
+                            .fg(app.theme.fg_dim)
+                            .bg(app.theme.bg_panel),
+                    ),
+                ]),
+            ]);
+            f.render_widget(actions, v_chunks[2]);
+        }
     }
 }
 

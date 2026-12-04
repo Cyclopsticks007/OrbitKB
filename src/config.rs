@@ -32,6 +32,7 @@ pub struct AppConfig {
     pub show_backlinks_panel: bool,
     pub daily_notes_folder: String,
     pub attachments_folder: String,
+    pub auto_check_updates: bool,
     pub update_repo: Option<String>,
     pub server: TransferServerConfig,
 }
@@ -63,6 +64,7 @@ impl Default for AppConfig {
             show_backlinks_panel: true,
             daily_notes_folder: "Daily".to_string(),
             attachments_folder: "Attachments".to_string(),
+            auto_check_updates: true,
             update_repo: None,
             server: TransferServerConfig::default(),
         }
@@ -84,10 +86,19 @@ impl Default for TransferServerConfig {
 
 impl AppConfig {
     pub fn global_config_path() -> Option<PathBuf> {
-        // Prefer ~/.config/orbit-kb/config.toml on macOS/Linux so it's consistent across local & SSH
-        dirs::home_dir()
-            .map(|h| h.join(".config").join("orbit-kb").join("config.toml"))
-            .or_else(|| dirs::config_dir().map(|d| d.join("orbit-kb").join("config.toml")))
+        #[cfg(target_os = "windows")]
+        {
+            dirs::config_dir()
+                .map(|d| d.join("orbit-kb").join("config.toml"))
+                .or_else(|| dirs::home_dir().map(|h| h.join(".orbit-kb").join("config.toml")))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // Prefer ~/.config/orbit-kb/config.toml on macOS/Linux so it's consistent across local & SSH
+            dirs::home_dir()
+                .map(|h| h.join(".config").join("orbit-kb").join("config.toml"))
+                .or_else(|| dirs::config_dir().map(|d| d.join("orbit-kb").join("config.toml")))
+        }
     }
 
     pub fn load_global() -> Self {
@@ -297,20 +308,22 @@ pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
     }
 
     // 3. Scan common directories (1 level deep) for `.obsidian/` marker folders
+    let mut search_roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        let search_roots = [
-            home.clone(),
-            home.join("Documents"),
-            home.join("Obsidian"),
-            home.join("Notes"),
-        ];
-        for root in search_roots {
-            if let Ok(entries) = fs::read_dir(&root) {
-                for ent in entries.flatten() {
-                    let p = ent.path();
-                    if p.is_dir() && p.join(".obsidian").is_dir() {
-                        push_if_valid(p, "Detected .obsidian");
-                    }
+        search_roots.push(home.clone());
+        search_roots.push(home.join("Documents"));
+        search_roots.push(home.join("Obsidian"));
+        search_roots.push(home.join("Notes"));
+    }
+    if let Some(docs) = dirs::document_dir() {
+        search_roots.push(docs);
+    }
+    for root in search_roots {
+        if let Ok(entries) = fs::read_dir(&root) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() && p.join(".obsidian").is_dir() {
+                    push_if_valid(p, "Detected .obsidian");
                 }
             }
         }

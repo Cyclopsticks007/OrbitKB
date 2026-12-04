@@ -29,6 +29,22 @@ pub struct LauncherStatus {
     pub update_repo: String,
 }
 
+pub fn binary_filename() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "orbit-kb.exe"
+    } else {
+        "orbit-kb"
+    }
+}
+
+pub fn alias_filename() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "orbit.cmd"
+    } else {
+        "orbit"
+    }
+}
+
 pub fn install_dir() -> Result<PathBuf> {
     if let Ok(override_dir) = std::env::var("ORBIT_INSTALL_DIR") {
         let trimmed = override_dir.trim();
@@ -36,8 +52,18 @@ pub fn install_dir() -> Result<PathBuf> {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not determine home directory"))?;
-    Ok(home.join(".local").join("bin"))
+    #[cfg(target_os = "windows")]
+    {
+        let base = dirs::data_local_dir()
+            .or_else(dirs::home_dir)
+            .ok_or_else(|| anyhow!("Could not determine LocalAppData directory"))?;
+        Ok(base.join("OrbitKB").join("bin"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not determine home directory"))?;
+        Ok(home.join(".local").join("bin"))
+    }
 }
 
 pub fn macos_app_bundle_path() -> Option<PathBuf> {
@@ -53,6 +79,17 @@ pub fn linux_desktop_entry_path() -> Option<PathBuf> {
     })
 }
 
+pub fn windows_start_menu_shortcut_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|appdata| {
+        appdata
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Orbit KB.lnk")
+    })
+}
+
 pub fn is_dir_on_path(dir: &Path) -> bool {
     let Ok(path_var) = std::env::var("PATH") else {
         return false;
@@ -63,15 +100,15 @@ pub fn is_dir_on_path(dir: &Path) -> bool {
     })
 }
 
-/// Install `orbit-kb` and short alias `orbit` into `~/.local/bin`, wire shell PATH,
-/// and create a native macOS `Orbit KB.app` (Spotlight/Dock) or Linux `.desktop` launcher.
+/// Install `orbit-kb` and short alias `orbit` into the OS bin folder, wire user PATH,
+/// and create a native macOS `Orbit KB.app`, Linux `.desktop`, or Windows Start Menu shortcut.
 pub fn install_self(skip_binary_copy: bool) -> Result<InstallReport> {
     let dir = install_dir()?;
     fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create install directory {}", dir.display()))?;
 
-    let target_bin = dir.join("orbit-kb");
-    let alias_path = dir.join("orbit");
+    let target_bin = dir.join(binary_filename());
+    let alias_path = dir.join(alias_filename());
 
     if !skip_binary_copy {
         let current_exe =
@@ -93,13 +130,16 @@ pub fn install_self(skip_binary_copy: bool) -> Result<InstallReport> {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
             }
+            if target_bin.exists() {
+                let _ = fs::remove_file(&target_bin);
+            }
             fs::rename(&tmp_path, &target_bin).with_context(|| {
                 format!("Failed to install binary at {}", target_bin.display())
             })?;
         }
     }
 
-    // Create short `orbit` command symlink -> `orbit-kb`
+    // Create short `orbit` command (`orbit` symlink on Unix, `orbit.cmd` wrapper on Windows)
     #[cfg(unix)]
     {
         if alias_path.exists() || alias_path.symlink_metadata().is_ok() {
@@ -112,12 +152,22 @@ pub fn install_self(skip_binary_copy: bool) -> Result<InstallReport> {
             )
         })?;
     }
+    #[cfg(target_os = "windows")]
+    {
+        let cmd_body = format!("@echo off\r\n\"{}\" %*\r\n", target_bin.display());
+        fs::write(&alias_path, cmd_body).with_context(|| {
+            format!(
+                "Failed to create `orbit.cmd` shim at {}",
+                alias_path.display()
+            )
+        })?;
+    }
 
-    // Ensure `~/.local/bin` is exported in user's shell profile(s)
+    // Ensure install directory is exported in user's shell PATH (or Windows User Environment)
     let path_already_configured = is_dir_on_path(&dir);
-    let updated_profiles = ensure_shell_profiles_have_path(&dir)?;
+    let updated_profiles = ensure_user_path_configured(&dir)?;
 
-    // Install native OS desktop / Spotlight launcher
+    // Install native OS desktop / Spotlight / Start Menu launcher
     let app_launcher_path = install_os_app_launcher(&target_bin)?;
 
     Ok(InstallReport {
@@ -133,8 +183,8 @@ pub fn install_self(skip_binary_copy: bool) -> Result<InstallReport> {
 pub fn uninstall_self() -> Result<Vec<String>> {
     let mut removed = Vec::new();
     let dir = install_dir()?;
-    let bin = dir.join("orbit-kb");
-    let alias = dir.join("orbit");
+    let bin = dir.join(binary_filename());
+    let alias = dir.join(alias_filename());
 
     if alias.exists() || alias.symlink_metadata().is_ok() {
         fs::remove_file(&alias)?;
@@ -164,20 +214,30 @@ pub fn uninstall_self() -> Result<Vec<String>> {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(lnk) = windows_start_menu_shortcut_path() {
+        if lnk.exists() {
+            fs::remove_file(&lnk)?;
+            removed.push(format!("Removed Start Menu shortcut {}", lnk.display()));
+        }
+    }
+
     Ok(removed)
 }
 
 pub fn check_install_status() -> LauncherStatus {
     let dir = install_dir().unwrap_or_else(|_| PathBuf::from(".local/bin"));
-    let installed_binary = dir.join("orbit-kb");
-    let alias = dir.join("orbit");
+    let installed_binary = dir.join(binary_filename());
+    let alias = dir.join(alias_filename());
     let current_exe = std::env::current_exe().ok();
 
     #[cfg(target_os = "macos")]
     let app_launcher_path = macos_app_bundle_path();
     #[cfg(target_os = "linux")]
     let app_launcher_path = linux_desktop_entry_path();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    let app_launcher_path = windows_start_menu_shortcut_path();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let app_launcher_path: Option<PathBuf> = None;
 
     let app_launcher_installed = app_launcher_path
@@ -206,7 +266,12 @@ pub fn print_doctor_report() {
     let st = check_install_status();
     let ok = |b: bool| if b { "✓" } else { "✗" };
 
-    println!("◎ Orbit KB Doctor — v{}", st.version);
+    println!(
+        "◎ Orbit KB Doctor — v{} ({}-{})",
+        st.version,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     println!("────────────────────────────────────────────────────────");
     if let Some(cur) = &st.current_exe {
         println!("  Running binary:   {}", cur.display());
@@ -229,7 +294,9 @@ pub fn print_doctor_report() {
         "  {} PATH configured: {}",
         ok(st.on_path),
         if st.on_path {
-            "~/.local/bin is on PATH"
+            "install directory is on PATH"
+        } else if cfg!(target_os = "windows") {
+            "open a new Terminal / PowerShell window to pick up PATH"
         } else {
             "restart your terminal or run: source ~/.zshrc"
         }
@@ -240,7 +307,7 @@ pub fn print_doctor_report() {
             ok(st.app_launcher_installed),
             app_path.display(),
             if st.app_launcher_installed {
-                "Spotlight / Applications ready"
+                "OS Launcher ready"
             } else {
                 "run `orbit-kb install` to create"
             }
@@ -265,64 +332,82 @@ pub fn print_doctor_report() {
     println!("Quick commands: `orbit`, `orbit vault`, `orbit daily`, `orbit update`, `orbit install`");
 }
 
-fn ensure_shell_profiles_have_path(dir: &Path) -> Result<Vec<PathBuf>> {
-    let Some(home) = dirs::home_dir() else {
-        return Ok(Vec::new());
-    };
-    let dir_str = dir.display().to_string();
-    let export_line = if dir == home.join(".local").join("bin") {
-        "export PATH=\"$HOME/.local/bin:$PATH\"".to_string()
-    } else {
-        format!("export PATH=\"{}:$PATH\"", dir_str)
-    };
+fn ensure_user_path_configured(dir: &Path) -> Result<Vec<PathBuf>> {
+    #[cfg(target_os = "windows")]
+    {
+        let dir_str = dir.display().to_string();
+        let ps = format!(
+            "$d = '{}'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+             if (-not $p) {{ $p = '' }}; \
+             $parts = $p -split ';' | Where-Object {{ $_ -ne '' }}; \
+             if ($parts -notcontains $d) {{ \
+               $newPath = ($parts + $d) -join ';'; \
+               [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') \
+             }}",
+            dir_str.replace('\'', "''")
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .status();
+        return Ok(vec![PathBuf::from("HKCU\\Environment\\Path")]);
+    }
 
-    let mut updated = Vec::new();
-    let posix_candidates = [
-        home.join(".zshrc"),
-        home.join(".bashrc"),
-        home.join(".bash_profile"),
-    ];
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(home) = dirs::home_dir() else {
+            return Ok(Vec::new());
+        };
+        let dir_str = dir.display().to_string();
+        let export_line = if dir == home.join(".local").join("bin") {
+            "export PATH=\"$HOME/.local/bin:$PATH\"".to_string()
+        } else {
+            format!("export PATH=\"{}:$PATH\"", dir_str)
+        };
 
-    let mut any_posix_exists = false;
-    for profile in &posix_candidates {
-        if profile.exists() {
-            any_posix_exists = true;
-            if append_path_if_missing(profile, &export_line, &dir_str)? {
-                updated.push(profile.clone());
+        let mut updated = Vec::new();
+        let posix_candidates = [
+            home.join(".zshrc"),
+            home.join(".bashrc"),
+            home.join(".bash_profile"),
+        ];
+
+        let mut any_posix_exists = false;
+        for profile in &posix_candidates {
+            if profile.exists() {
+                any_posix_exists = true;
+                if append_path_if_missing(profile, &export_line, &dir_str)? {
+                    updated.push(profile.clone());
+                }
             }
         }
-    }
 
-    // On a fresh macOS install where ~/.zshrc doesn't exist yet, create it cleanly
-    if !any_posix_exists {
-        let default_profile = if cfg!(target_os = "macos") {
-            home.join(".zshrc")
-        } else {
-            home.join(".bashrc")
-        };
-        if append_path_if_missing(&default_profile, &export_line, &dir_str)? {
-            updated.push(default_profile);
+        if !any_posix_exists {
+            let default_profile = if cfg!(target_os = "macos") {
+                home.join(".zshrc")
+            } else {
+                home.join(".bashrc")
+            };
+            if append_path_if_missing(&default_profile, &export_line, &dir_str)? {
+                updated.push(default_profile);
+            }
         }
-    }
 
-    // Fish shell support if present
-    let fish_cfg = home.join(".config").join("fish").join("config.fish");
-    if fish_cfg.exists() {
-        let fish_line = format!("fish_add_path {}", dir_str);
-        if append_path_if_missing(&fish_cfg, &fish_line, &dir_str)? {
-            updated.push(fish_cfg);
+        let fish_cfg = home.join(".config").join("fish").join("config.fish");
+        if fish_cfg.exists() {
+            let fish_line = format!("fish_add_path {}", dir_str);
+            if append_path_if_missing(&fish_cfg, &fish_line, &dir_str)? {
+                updated.push(fish_cfg);
+            }
         }
-    }
 
-    Ok(updated)
+        Ok(updated)
+    }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn append_path_if_missing(profile: &Path, line: &str, dir_str: &str) -> Result<bool> {
     let existing = fs::read_to_string(profile).unwrap_or_default();
-    if existing.contains(line)
-        || existing.contains(".local/bin")
-        || existing.contains(dir_str)
-    {
+    if existing.contains(line) || existing.contains(".local/bin") || existing.contains(dir_str) {
         return Ok(false);
     }
 
@@ -376,7 +461,6 @@ fn install_os_app_launcher(binary_path: &Path) -> Result<Option<PathBuf>> {
         );
         fs::write(contents.join("Info.plist"), info_plist)?;
 
-        // Launch inside Terminal.app (or iTerm2 if running) so Spotlight / Dock double-click opens Orbit KB instantly
         let bin_display = binary_path.display().to_string().replace('"', "\\\"");
         let launch_script = format!(
             r#"#!/usr/bin/env sh
@@ -421,7 +505,31 @@ osascript -e 'tell application "Terminal"' \
         return Ok(Some(desktop_path));
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let Some(lnk_path) = windows_start_menu_shortcut_path() else {
+            return Ok(None);
+        };
+        if let Some(parent) = lnk_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; \
+             $sc = $ws.CreateShortcut('{}'); \
+             $sc.TargetPath = '{}'; \
+             $sc.WorkingDirectory = $env:USERPROFILE; \
+             $sc.Description = 'Orbit Knowledge Base — Terminal Second Brain'; \
+             $sc.Save()",
+            lnk_path.display().to_string().replace('\'', "''"),
+            binary_path.display().to_string().replace('\'', "''")
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .status();
+        return Ok(Some(lnk_path));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = binary_path;
         Ok(None)
@@ -439,7 +547,6 @@ mod tests {
 
         let line = "export PATH=\"$HOME/.local/bin:$PATH\"";
         assert!(append_path_if_missing(&tmp, line, "/tmp/.local/bin").unwrap());
-        // Second call must NOT duplicate!
         assert!(!append_path_if_missing(&tmp, line, "/tmp/.local/bin").unwrap());
 
         let content = fs::read_to_string(&tmp).unwrap();

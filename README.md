@@ -69,25 +69,38 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 
 ---
 
-## 🚀 Clean Install & Built-in Launcher
+## 🚀 Clean Install & Built-in Launchers (macOS · Linux · Windows)
 
-### Option 1: One-Line Installer (macOS & Linux)
-Downloads the prebuilt binary for your platform (Apple Silicon, Intel Mac, Linux `x86_64`, or Linux `arm64`), verifies its SHA-256 checksum, installs both `orbit-kb` and the short **`orbit`** command into `~/.local/bin`, configures your shell `PATH`, and creates **`~/Applications/Orbit KB.app`** on macOS (Spotlight / Dock ready) or a `.desktop` launcher on Linux:
+Dedicated platform installers live in [`Install/`](Install/) and ready-to-use OS launchers live in [`Launchers/`](Launchers/):
 
+| Platform | Installer | Launcher |
+| :--- | :--- | :--- |
+| **Apple Silicon Mac** (M1–M4) | [`Install/macOS-Apple-Silicon/install-orbit-kb.command`](Install/macOS-Apple-Silicon/install-orbit-kb.command) | `~/Applications/Orbit KB.app` & [`Launchers/macOS/`](Launchers/macOS/) |
+| **Intel Mac** (`x86_64`) | [`Install/macOS-Intel/install-orbit-kb.command`](Install/macOS-Intel/install-orbit-kb.command) | `~/Applications/Orbit KB.app` & [`Launchers/macOS/`](Launchers/macOS/) |
+| **Linux** (`x86_64` & `ARM64`) | [`Install/Linux/install-orbit-kb.sh`](Install/Linux/install-orbit-kb.sh) | `~/.local/share/applications/orbit-kb.desktop` & [`Launchers/Linux/`](Launchers/Linux/) |
+| **Windows 10 / 11** (`x64` & `ARM64`) | [`Install/Windows/Install-OrbitKB.bat`](Install/Windows/Install-OrbitKB.bat) / [`install-orbit-kb.ps1`](Install/Windows/install-orbit-kb.ps1) | Start Menu `Orbit KB` & [`Launchers/Windows/`](Launchers/Windows/) |
+
+### Option 1: One-Line Installers
+**macOS & Linux:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Cyclopsticks007/OrbitKB/main/install.sh | sh
 ```
 
-*(Testing while the repo is private? Export `GITHUB_TOKEN` and run `sh install.sh`.)*
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/Cyclopsticks007/OrbitKB/main/Install/Windows/install-orbit-kb.ps1 | iex
+```
+
+*(Testing while the repo is private? Export `GITHUB_TOKEN` — or sign in with `gh auth login` — and run the script in `Install/`.)*
 
 ### Option 2: Direct Binary Download (No Rust Required)
-Download the `.tar.gz` for your platform from [GitHub Releases](https://github.com/Cyclopsticks007/OrbitKB/releases/latest), extract `orbit-kb`, and run its built-in self-installer once:
+Download the release archive for your OS from [GitHub Releases](https://github.com/Cyclopsticks007/OrbitKB/releases/latest), extract `orbit-kb` (or `orbit-kb.exe`), and run its built-in self-installer once:
 
 ```bash
 ./orbit-kb install
 ```
 
-That single command automatically installs `orbit` & `orbit-kb` into `~/.local/bin`, updates `~/.zshrc`/`~/.bashrc`, and creates **Orbit KB.app** in `~/Applications` so you can launch it directly from Spotlight (`Cmd+Space` → `Orbit KB`)!
+That single command automatically installs `orbit` & `orbit-kb`, wires your `PATH`, and creates your OS app launcher (**Orbit KB.app** on macOS, `.desktop` on Linux, **Start Menu shortcut** on Windows).
 
 ### Option 3: Install from Source with Cargo
 Requires [Rust](https://rustup.rs/) (edition 2024 / Rust 1.85+):
@@ -140,18 +153,21 @@ Inside the app, press **`V`** or run **`:vault`** anytime to switch vaults live.
 
 ---
 
-## 🔄 Updating Orbit KB
+## 🔄 Automatic Startup Update Check & In-App Updater
 
-Orbit KB includes both a CLI updater and an **in-app updater** backed by GitHub Releases and SHA-256 verification:
+On every launch, Orbit KB checks GitHub Releases asynchronously in the background (0ms startup delay, silently ignored if offline). Whenever a newer release is available, an **Update Dialog** pops up inside the app with release notes and one-key actions:
+- **`[Enter]` / `[u]` Update Now** — downloads the matching platform archive (`.tar.gz` on macOS/Linux, `.zip` on Windows), verifies its SHA-256 checksum against `checksums.txt`, and swaps the binary atomically in place!
+- **`[s]` / `[Esc]` Later** — dismisses for now
+- **`[d]` Disable Auto-Check** — disables startup checks (toggle anytime under **`5 Settings` → `Auto-Check Updates on Launch`**)
 
+You can also check or update manually anytime:
 - **From your terminal**:
   ```bash
   orbit check       # Check if a newer release is available
   orbit update      # Download, verify SHA-256, and update in place (alias: `orbit up`)
   ```
 - **From inside Orbit KB**:
-  - Open **`5 Settings`** and press **`U`** (or click **`[U] Check for Updates`**) to check live and install right inside the app, OR
-  - Type **`:update`** in the command palette anytime!
+  - Open **`5 Settings`** and press **`U`** (or click **`[U] Check for Updates`**), or type **`:update`** in the command palette!
 
 ---
 

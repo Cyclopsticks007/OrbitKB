@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Orbit KB
+GenericName=Knowledge Base
+Comment=Terminal-native Second Brain & Obsidian vault companion
+Exec=orbit-kb
+Terminal=true
+Categories=Utility;Office;TextEditor;
+Keywords=obsidian;markdown;notes;second-brain;mindmap;

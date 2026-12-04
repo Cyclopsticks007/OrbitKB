@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -12,8 +12,14 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum UpdateStatus {
     Idle,
     Checking,
-    UpToDate { version: String },
-    Available { latest: String, url: String },
+    UpToDate {
+        version: String,
+    },
+    Available {
+        latest: String,
+        url: String,
+        notes: String,
+    },
     Error(String),
 }
 
@@ -24,64 +30,13 @@ impl UpdateStatus {
             UpdateStatus::Checking => "Checking GitHub Releases...".to_string(),
             UpdateStatus::UpToDate { version } => format!("✓ Up to date (v{})", version),
             UpdateStatus::Available { latest, .. } => {
-                format!("✦ Update available: v{} → v{} (press [U] to install!)", CURRENT_VERSION, latest)
+                format!(
+                    "✦ Update available: v{} → v{} (press [U] to install!)",
+                    CURRENT_VERSION, latest
+                )
             }
             UpdateStatus::Error(e) => format!("Check failed: {}", e),
         }
-    }
-}
-
-/// Non-printing async check for the TUI (never writes to stdout while Ratatui owns the screen).
-pub async fn check_latest_release(repo: &str) -> UpdateStatus {
-    let repo = repo.trim().trim_matches('/');
-    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
-    let token = std::env::var("GITHUB_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-    else {
-        return UpdateStatus::Error("HTTP client error".to_string());
-    };
-
-    let mut req = client
-        .get(&api_url)
-        .header("Accept", "application/vnd.github+json");
-    if let Some(tok) = &token {
-        req = req.bearer_auth(tok);
-    }
-
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => return UpdateStatus::Error(format!("Network error: {}", e)),
-    };
-
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return UpdateStatus::Error("No public release found (export GITHUB_TOKEN if private)".to_string());
-    }
-    if !resp.status().is_success() {
-        return UpdateStatus::Error(format!("GitHub HTTP {}", resp.status()));
-    }
-
-    match resp.json::<GitHubRelease>().await {
-        Ok(release) => {
-            let latest = release.tag_name.trim_start_matches('v').to_string();
-            if is_newer_version(CURRENT_VERSION, &latest) {
-                UpdateStatus::Available {
-                    latest,
-                    url: release.html_url,
-                }
-            } else {
-                UpdateStatus::UpToDate {
-                    version: CURRENT_VERSION.to_string(),
-                }
-            }
-        }
-        Err(e) => UpdateStatus::Error(format!("Invalid response: {}", e)),
     }
 }
 
@@ -102,13 +57,47 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
-/// Detect the release target triple matching our GitHub Actions release matrix.
-pub fn current_target_triple() -> Result<&'static str> {
+/// Remove any leftover `.orbit-kb.old` / `.orbit-kb.old.exe` from a previous in-place update.
+pub fn cleanup_old_update_backup() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let _ = fs::remove_file(parent.join(".orbit-kb.update.bak"));
+            let _ = fs::remove_file(parent.join(".orbit-kb.old.exe"));
+        }
+    }
+}
+
+/// Detect the release target triple(s) matching our GitHub Actions release matrix.
+/// Returns primary target plus optional fallback (e.g. Windows ARM64 can run x64 via Prism).
+pub fn candidate_asset_names() -> Result<(Vec<String>, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
-        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Ok((
+            vec!["orbit-kb-aarch64-apple-darwin.tar.gz".to_string()],
+            "orbit-kb",
+        )),
+        ("macos", "x86_64") => Ok((
+            vec!["orbit-kb-x86_64-apple-darwin.tar.gz".to_string()],
+            "orbit-kb",
+        )),
+        ("linux", "x86_64") => Ok((
+            vec!["orbit-kb-x86_64-unknown-linux-gnu.tar.gz".to_string()],
+            "orbit-kb",
+        )),
+        ("linux", "aarch64") => Ok((
+            vec!["orbit-kb-aarch64-unknown-linux-gnu.tar.gz".to_string()],
+            "orbit-kb",
+        )),
+        ("windows", "x86_64") => Ok((
+            vec!["orbit-kb-x86_64-pc-windows-msvc.zip".to_string()],
+            "orbit-kb.exe",
+        )),
+        ("windows", "aarch64") => Ok((
+            vec![
+                "orbit-kb-aarch64-pc-windows-msvc.zip".to_string(),
+                "orbit-kb-x86_64-pc-windows-msvc.zip".to_string(),
+            ],
+            "orbit-kb.exe",
+        )),
         (os, arch) => bail!(
             "No prebuilt binary available for {}-{}. Update from source with:\n  cargo install --git https://github.com/Cyclopsticks007/OrbitKB --force",
             os,
@@ -117,8 +106,65 @@ pub fn current_target_triple() -> Result<&'static str> {
     }
 }
 
+/// Non-printing async check for the TUI (never writes to stdout while Ratatui owns the screen).
+pub async fn check_latest_release(repo: &str) -> UpdateStatus {
+    let repo = repo.trim().trim_matches('/');
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+    else {
+        return UpdateStatus::Error("HTTP client error".to_string());
+    };
+
+    let mut req = client
+        .get(&api_url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tok) = &token {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => return UpdateStatus::Error(format!("Offline / network: {}", e)),
+    };
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return UpdateStatus::Error(
+            "No public release found (export GITHUB_TOKEN if repo is private)".to_string(),
+        );
+    }
+    if !resp.status().is_success() {
+        return UpdateStatus::Error(format!("GitHub HTTP {}", resp.status()));
+    }
+
+    match resp.json::<GitHubRelease>().await {
+        Ok(release) => {
+            let latest = release.tag_name.trim_start_matches('v').to_string();
+            if is_newer_version(CURRENT_VERSION, &latest) {
+                UpdateStatus::Available {
+                    latest,
+                    url: release.html_url,
+                    notes: release.body,
+                }
+            } else {
+                UpdateStatus::UpToDate {
+                    version: CURRENT_VERSION.to_string(),
+                }
+            }
+        }
+        Err(e) => UpdateStatus::Error(format!("Invalid response: {}", e)),
+    }
+}
+
 /// Check GitHub Releases for a newer version of `orbit-kb`, and optionally install it in place.
-/// Supports public repos with no token, and private repos when `GITHUB_TOKEN` is exported.
+/// Supports macOS, Linux, and Windows, plus optional `GITHUB_TOKEN` for private repos.
 pub async fn run_self_update(repo: &str, check_only: bool) -> Result<()> {
     let repo = repo.trim().trim_matches('/');
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
@@ -181,21 +227,19 @@ pub async fn run_self_update(repo: &str, check_only: bool) -> Result<()> {
     }
 
     if check_only {
-        println!("Run `orbit-kb update` to download and install v{}.", latest_ver);
+        println!("Run `orbit update` to download and install v{}.", latest_ver);
         return Ok(());
     }
 
-    let target = current_target_triple()?;
-    let expected_asset = format!("orbit-kb-{}.tar.gz", target);
-    let asset = release
-        .assets
+    let (candidates, bin_name) = candidate_asset_names()?;
+    let asset = candidates
         .iter()
-        .find(|a| a.name == expected_asset)
+        .find_map(|name| release.assets.iter().find(|a| &a.name == name))
         .ok_or_else(|| {
             anyhow!(
-                "Release {} does not contain asset '{}'. Download manually from {}",
+                "Release {} does not contain asset '{}' for this platform. Download manually from {}",
                 release.tag_name,
-                expected_asset,
+                candidates.join(" or "),
                 release.html_url
             )
         })?;
@@ -205,7 +249,7 @@ pub async fn run_self_update(repo: &str, check_only: bool) -> Result<()> {
         .await
         .context("Failed to download release archive")?;
 
-    // Verify SHA-256 checksum if `checksums.txt` is published alongside the release!
+    // Verify SHA-256 checksum if `checksums.txt` is published alongside the release
     if let Some(checksum_asset) = release.assets.iter().find(|a| a.name == "checksums.txt") {
         let sums_bytes = download_release_asset(&client, checksum_asset, token.as_deref())
             .await
@@ -226,8 +270,13 @@ pub async fn run_self_update(repo: &str, check_only: bool) -> Result<()> {
         }
     }
 
-    let binary_bytes = extract_binary_from_targz(&archive_bytes, "orbit-kb")
-        .context("Failed to extract `orbit-kb` binary from release archive")?;
+    let binary_bytes = if asset.name.ends_with(".zip") {
+        extract_binary_from_zip(&archive_bytes, bin_name)
+            .with_context(|| format!("Failed to extract `{}` from zip archive", bin_name))?
+    } else {
+        extract_binary_from_targz(&archive_bytes, bin_name)
+            .with_context(|| format!("Failed to extract `{}` from tar.gz archive", bin_name))?
+    };
 
     let current_exe = std::env::current_exe().context("Could not locate current executable")?;
     replace_executable(&current_exe, &binary_bytes)?;
@@ -268,7 +317,7 @@ async fn download_release_asset(
     Ok(bytes.to_vec())
 }
 
-/// Compare two semver strings (e.g. "0.2.0" vs "0.3.0"). Returns true iff `latest > current`.
+/// Compare two semver strings (e.g. "0.3.0" vs "0.4.0"). Returns true iff `latest > current`.
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     let parse = |s: &str| -> (u64, u64, u64) {
         let clean = s
@@ -343,7 +392,7 @@ pub fn extract_binary_from_targz(targz: &[u8], target_name: &str) -> Result<Vec<
             .and_then(|n| n.to_str())
             .unwrap_or("");
 
-        if file_base == target_name && file_size > 0 {
+        if file_base.eq_ignore_ascii_case(target_name) && file_size > 0 {
             return Ok(tar_data[data_start..data_end].to_vec());
         }
 
@@ -354,12 +403,89 @@ pub fn extract_binary_from_targz(targz: &[u8], target_name: &str) -> Result<Vec<
     bail!("Binary '{}' not found inside release archive", target_name)
 }
 
+/// Minimal pure-Rust `.zip` extractor (reads Central Directory so data-descriptor flags work cleanly).
+pub fn extract_binary_from_zip(zip: &[u8], target_name: &str) -> Result<Vec<u8>> {
+    // Locate End of Central Directory record (`PK\x05\x06`)
+    if zip.len() < 22 {
+        bail!("Zip archive too small");
+    }
+    let search_start = zip.len().saturating_sub(65557);
+    let eocd_pos = (search_start..=(zip.len() - 22))
+        .rev()
+        .find(|&i| &zip[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| anyhow!("Missing ZIP End of Central Directory"))?;
+
+    let cd_size = u32::from_le_bytes(zip[eocd_pos + 12..eocd_pos + 16].try_into()?) as usize;
+    let cd_offset = u32::from_le_bytes(zip[eocd_pos + 16..eocd_pos + 20].try_into()?) as usize;
+    let cd_end = cd_offset.saturating_add(cd_size).min(zip.len());
+
+    let mut pos = cd_offset;
+    while pos + 46 <= cd_end {
+        if &zip[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16::from_le_bytes(zip[pos + 10..pos + 12].try_into()?);
+        let comp_size = u32::from_le_bytes(zip[pos + 20..pos + 24].try_into()?) as usize;
+        let name_len = u16::from_le_bytes(zip[pos + 28..pos + 30].try_into()?) as usize;
+        let extra_len = u16::from_le_bytes(zip[pos + 30..pos + 32].try_into()?) as usize;
+        let comment_len = u16::from_le_bytes(zip[pos + 32..pos + 34].try_into()?) as usize;
+        let local_offset = u32::from_le_bytes(zip[pos + 42..pos + 46].try_into()?) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd_end {
+            break;
+        }
+        let name = String::from_utf8_lossy(&zip[name_start..name_end]).to_string();
+        let norm_name = name.replace('\\', "/");
+        let file_base = Path::new(&norm_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+
+        if file_base.eq_ignore_ascii_case(target_name) && local_offset + 30 <= zip.len() {
+            if &zip[local_offset..local_offset + 4] != b"PK\x03\x04" {
+                bail!("Invalid local file header inside zip");
+            }
+            let l_name_len =
+                u16::from_le_bytes(zip[local_offset + 26..local_offset + 28].try_into()?) as usize;
+            let l_extra_len =
+                u16::from_le_bytes(zip[local_offset + 28..local_offset + 30].try_into()?) as usize;
+            let data_start = local_offset + 30 + l_name_len + l_extra_len;
+            let data_end = data_start.saturating_add(comp_size);
+            if data_end > zip.len() {
+                bail!("Truncated zip entry data");
+            }
+            let raw = &zip[data_start..data_end];
+            return match method {
+                0 => Ok(raw.to_vec()),
+                8 => {
+                    let mut dec = DeflateDecoder::new(raw);
+                    let mut out = Vec::new();
+                    dec.read_to_end(&mut out)
+                        .context("Failed to inflate deflated zip entry")?;
+                    Ok(out)
+                }
+                m => bail!("Unsupported zip compression method {}", m),
+            };
+        }
+
+        pos = name_end + extra_len + comment_len;
+    }
+
+    bail!("Binary '{}' not found inside zip archive", target_name)
+}
+
 fn replace_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<()> {
     let parent = exe_path
         .parent()
         .ok_or_else(|| anyhow!("Executable has no parent directory"))?;
     let tmp_new = parent.join(".orbit-kb.update.tmp");
-    let tmp_bak = parent.join(".orbit-kb.update.bak");
+    let tmp_bak = if cfg!(target_os = "windows") {
+        parent.join(".orbit-kb.old.exe")
+    } else {
+        parent.join(".orbit-kb.update.bak")
+    };
 
     fs::write(&tmp_new, new_bytes).with_context(|| {
         format!(
@@ -378,10 +504,10 @@ fn replace_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<()> {
     let _ = fs::remove_file(&tmp_bak);
     fs::rename(exe_path, &tmp_bak).context("Failed to back up current binary")?;
     if let Err(e) = fs::rename(&tmp_new, exe_path) {
-        // Roll back cleanly if atomic rename fails
         let _ = fs::rename(&tmp_bak, exe_path);
         return Err(e).context("Failed to replace binary (rolled back safely)");
     }
+    // On Windows a running exe cannot be unlinked immediately; it will be cleaned up on next launch.
     let _ = fs::remove_file(&tmp_bak);
     Ok(())
 }
@@ -401,10 +527,29 @@ mod tests {
 
     #[test]
     fn checksum_lookup_works() {
-        let sample = "abc123def456  orbit-kb-aarch64-apple-darwin.tar.gz\n999888  orbit-kb-x86_64-unknown-linux-gnu.tar.gz\n";
+        let sample = "abc123def456  orbit-kb-aarch64-apple-darwin.tar.gz\n999888  orbit-kb-x86_64-pc-windows-msvc.zip\n";
         assert_eq!(
             find_expected_sha256(sample, "orbit-kb-aarch64-apple-darwin.tar.gz").as_deref(),
             Some("abc123def456")
         );
+        assert_eq!(
+            find_expected_sha256(sample, "orbit-kb-x86_64-pc-windows-msvc.zip").as_deref(),
+            Some("999888")
+        );
+    }
+
+    #[test]
+    fn extracts_binary_from_pkzip_archive() {
+        let tmp = std::env::temp_dir().join(format!("orbit_zip_upd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let payload = b"MZ-fake-orbit-windows-exe-bytes";
+        fs::write(tmp.join("orbit-kb.exe"), payload).unwrap();
+
+        let zip_bytes = crate::transfer::build_zip_from_dir(&tmp).unwrap();
+        let extracted = extract_binary_from_zip(&zip_bytes, "orbit-kb.exe").unwrap();
+        assert_eq!(extracted, payload);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

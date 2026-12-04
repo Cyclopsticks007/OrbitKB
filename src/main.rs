@@ -24,7 +24,7 @@ use orbit_kb::seed::seed_sample_vault;
 use orbit_kb::theme::Theme;
 use orbit_kb::transfer::{TransferRegistry, spawn_transfer_server};
 use orbit_kb::ui;
-use orbit_kb::update::{UpdateStatus, run_self_update};
+use orbit_kb::update::{UpdateStatus, cleanup_old_update_backup, run_self_update};
 use orbit_kb::vault::VaultIndex;
 
 #[derive(Parser, Debug)]
@@ -142,6 +142,9 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Clean up any leftover `.orbit-kb.old.exe` / `.bak` from a prior in-place update
+    cleanup_old_update_backup();
+
     let cli = Cli::parse();
     let mut force_vault_picker = false;
     let mut open_daily_on_start = false;
@@ -344,6 +347,8 @@ async fn main() -> Result<()> {
     if force_vault_picker || needs_first_run_picker {
         app.open_vault_picker(needs_first_run_picker);
     }
+    // Check GitHub Releases asynchronously on launch (0ms startup delay; opens Update Dialog if newer)
+    app.spawn_startup_update_check();
     run_tui(&mut app).await
 }
 
@@ -506,9 +511,14 @@ async fn run_tui(app: &mut App) -> Result<()> {
 }
 
 fn launch_external_editor(path: &Path, line: usize) {
+    let default_editor = if cfg!(target_os = "windows") {
+        "notepad"
+    } else {
+        "vim"
+    };
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
-        .unwrap_or_else(|_| "vim".to_string());
+        .unwrap_or_else(|_| default_editor.to_string());
 
     let mut cmd = Command::new(&editor);
     if editor.contains("vim") || editor.contains("nvim") || editor.contains("nano") {
@@ -543,6 +553,17 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
         "remote" | "ssh" | "transfers" | "dl" => app.tab = ActiveTab::Transfers,
         "setup" | "picker" => {
             app.open_vault_picker(true);
+        }
+        "update-dialog" | "update" => {
+            app.modal = orbit_kb::app::ModalOverlay::UpdateDialog {
+                current: env!("CARGO_PKG_VERSION").to_string(),
+                latest: "0.5.0".to_string(),
+                release_url: "https://github.com/Cyclopsticks007/OrbitKB/releases/tag/v0.5.0"
+                    .to_string(),
+                release_notes:
+                    "- Added full Windows & Linux support\n- Automatic startup update dialog\n- Platform Install/ and Launchers/ folders"
+                        .to_string(),
+            };
         }
         _ => app.tab = ActiveTab::Vault,
     }
