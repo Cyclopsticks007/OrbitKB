@@ -47,6 +47,41 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     draw_status_deck(f, root_chunks[2], app);
     draw_modal_overlay(f, size, app);
+
+    // Capture exact rendered screen text BEFORE painting drag-selection highlight!
+    app.capture_screen_buffer(f.buffer_mut());
+    draw_selection_overlay(f, app);
+}
+
+fn draw_selection_overlay(f: &mut Frame, app: &App) {
+    let Some(sel) = app.selection else {
+        return;
+    };
+    if !sel.is_non_empty() {
+        return;
+    }
+    let buf = f.buffer_mut();
+    let area = *buf.area();
+    let ((_, sr), (_, er)) = sel.normalized();
+    let y_start = sr.max(area.y);
+    let y_end = er.min(area.y.saturating_add(area.height).saturating_sub(1));
+    let x_start = area.x;
+    let x_end = area.x.saturating_add(area.width).saturating_sub(1);
+
+    for y in y_start..=y_end {
+        for x in x_start..=x_end {
+            if sel.contains_cell(x, y) {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_style(
+                        Style::default()
+                            .fg(app.theme.bg)
+                            .bg(app.theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn draw_top_bar(f: &mut Frame, area: Rect, app: &App) {
@@ -228,7 +263,7 @@ fn draw_status_deck(f: &mut Frame, area: Rect, app: &App) {
                 .bg(app.theme.bg_elevated),
         ),
         Span::styled(
-            "  [/] Search  [:] Cmd  [e] Edit  [V] Switch Vault  [F] Format Tables  [?] Help ",
+            "  [/] Search  [y] Copy  [Y] Copy All  Drag: Select  [e] Edit  [V] Vault  [?] Help ",
             Style::default().fg(app.theme.fg_muted),
         ),
     ]);
@@ -268,6 +303,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 section_header("Global Navigation", &app.theme),
                 key_row("1..6", "Switch tabs: Vault · Note · Bases · Mind Map · Settings · Remote (SSH)", &app.theme),
                 key_row("V / :vault", "Point Orbit KB to any Obsidian vault or create a starter vault", &app.theme),
+                key_row("Drag / y / Y", "Mouse drag-select text · [y] Copy selection/view · [Y] Copy All as displayed", &app.theme),
                 key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, and full text", &app.theme),
                 key_row(":", "Command prompt (:vault, :daily, :update, :install, :fmt, :remote, :q)", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),

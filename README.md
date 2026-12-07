@@ -195,6 +195,7 @@ You can also check or update manually anytime:
 | Key | Action |
 | :--- | :--- |
 | `1` – `6` | Switch Tabs: `1 Vault` · `2 Note` · `3 Bases` · `4 Mind Map` · `5 Settings` · `6 Remote` |
+| `Drag` / `y` / `Y` | Click-and-drag to select & copy text as displayed · `y` Copy selection/view · `Y` Copy All as displayed |
 | `V` | Open Vault Picker / switch vaults live |
 | `/` | Fuzzy Finder across titles, YAML `aliases`, `#tags`, headings & full text with live preview |
 | `:` | Command Prompt (`:vault`, `:new`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q`) |

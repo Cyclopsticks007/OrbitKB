@@ -53,6 +53,18 @@ pub fn draw_bases_tab(f: &mut Frame, area: Rect, app: &App) {
             app.theme.title_style(false),
         ));
     let sb_inner = sidebar_block.inner(chunks[0]);
+    app.register_copy_pane(sb_inner, false);
+    if chunks[1].width > 2 && chunks[1].height > 4 {
+        app.register_copy_pane(
+            Rect::new(
+                chunks[1].x + 1,
+                chunks[1].y + 3,
+                chunks[1].width.saturating_sub(2),
+                chunks[1].height.saturating_sub(4),
+            ),
+            true,
+        );
+    }
 
     let sidebar = List::new(items)
         .highlight_style(

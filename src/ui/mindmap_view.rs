@@ -233,6 +233,7 @@ fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(app.theme.fg_dim),
         ));
     let inner = block.inner(area);
+    app.register_copy_pane(inner, true);
     f.render_widget(block, area);
 
     if app.mind_nodes.is_empty() || inner.width < 10 || inner.height < 4 {
@@ -622,6 +623,7 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(theme.fg_muted),
         ));
     let inner = graph_block.inner(chunks[0]);
+    app.register_copy_pane(inner, true);
 
     // Layer 1: High-res Braille edges (dim background edges first, bright 1-hop neighborhood edges on top!)
     let canvas = Canvas::default()
@@ -1064,6 +1066,7 @@ fn draw_canvas_board(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(app.theme.fg_muted),
         ));
     let inner = board_block.inner(chunks[0]);
+    app.register_copy_pane(inner, true);
     f.render_widget(board_block, chunks[0]);
 
     if inner.width >= 10 && inner.height >= 6 && !doc.nodes.is_empty() {

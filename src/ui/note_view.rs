@@ -79,6 +79,7 @@ pub fn draw_note_tab(f: &mut Frame, area: Rect, app: &App) {
         ));
 
     let inner = note_block.inner(chunks[0]);
+    app.register_copy_pane(inner, true);
     f.render_widget(note_block, chunks[0]);
 
     if let Some(doc) = &app.parsed_note {
@@ -286,6 +287,7 @@ pub fn draw_editor_mode(f: &mut Frame, area: Rect, app: &App, ed: &crate::editor
         .title(Span::styled(ed_title, app.theme.title_style(true)));
 
     let inner = ed_block.inner(chunks[0]);
+    app.register_copy_pane(inner, true);
     f.render_widget(ed_block, chunks[0]);
 
     let vh = inner.height.max(1) as usize;
@@ -374,6 +376,7 @@ pub fn draw_editor_mode(f: &mut Frame, area: Rect, app: &App, ed: &crate::editor
                 app.theme.title_style(false),
             ));
         let prev_inner = prev_block.inner(chunks[1]);
+        app.register_copy_pane(prev_inner, false);
         f.render_widget(prev_block, chunks[1]);
 
         let live_doc = parse_markdown_document(&ed.text());

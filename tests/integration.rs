@@ -194,5 +194,46 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     );
     assert_eq!(app.active_file.as_deref(), Some("Welcome to Orbit KB.md"));
 
+    // 7. Test mouse drag-to-select & pane-aware on-screen text extraction + Copy (y) / Copy All (Y)!
+    app.tab = ActiveTab::Vault;
+    app.editor = None;
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    // Drag across rows inside the right-hand Preview pane (x=46..95, y=5..9)
+    app.handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 46,
+            row: 5,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        128,
+        40,
+    );
+    app.handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+            column: 95,
+            row: 8,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        128,
+        40,
+    );
+    let sel = app.selection.expect("drag should create active selection");
+    assert!(sel.is_non_empty());
+    let extracted = app.last_screen.borrow().extract_selection(&sel);
+    assert!(!extracted.trim().is_empty());
+    // Must stay inside the right Preview pane (must NOT pull left Explorer folder names!)
+    assert!(!extracted.contains("Attachments"));
+    // Rendering with selection highlight overlay must succeed cleanly
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
+    // Test Copy All (`Y`) extracts full rendered document exactly as displayed on screen (including box tables!)
+    let (label, full_rendered) = app.render_all_as_displayed();
+    assert_eq!(label, "all rendered note content");
+    assert!(full_rendered.contains("Welcome to Orbit Knowledge Base"));
+    assert!(full_rendered.contains('╭'));
+
     let _ = fs::remove_dir_all(&tmp);
 }

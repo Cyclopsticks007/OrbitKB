@@ -21,9 +21,10 @@ use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode};
 use crate::seed::seed_sample_vault;
 use crate::theme::{IconSet, Theme};
 use crate::transfer::{
-    ShareEntry, TransferEvent, TransferRegistry, copy_to_osc52_clipboard, spawn_transfer_server,
+    ShareEntry, TransferEvent, TransferRegistry, copy_to_system_clipboard, spawn_transfer_server,
     spawn_url_fetch,
 };
+use crate::ui::note_view::render_parsed_document;
 use crate::update::{UpdateStatus, check_latest_release};
 use crate::vault::preview::{FilePreview, load_non_md_preview};
 use crate::vault::{FileKind, VaultIndex};
@@ -182,6 +183,171 @@ pub enum ClickTarget {
     TriggerInstallLauncher,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyPane {
+    pub rect: Rect,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSelection {
+    pub anchor: (u16, u16),
+    pub focus: (u16, u16),
+    pub active_drag: bool,
+    pub pane: Option<Rect>,
+}
+
+impl TextSelection {
+    /// Return `((start_col, start_row), (end_col, end_row))` sorted in reading order.
+    pub fn normalized(&self) -> ((u16, u16), (u16, u16)) {
+        if (self.anchor.1, self.anchor.0) <= (self.focus.1, self.focus.0) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub fn is_non_empty(&self) -> bool {
+        self.anchor != self.focus
+    }
+
+    /// Check whether screen cell `(col, row)` falls inside this pane-aware selection.
+    pub fn contains_cell(&self, col: u16, row: u16) -> bool {
+        let ((sc, sr), (ec, er)) = self.normalized();
+        if row < sr || row > er {
+            return false;
+        }
+        let (min_c, max_c) = if let Some(p) = self.pane {
+            (p.x, p.x.saturating_add(p.width).saturating_sub(1))
+        } else {
+            (0, u16::MAX)
+        };
+        if col < min_c || col > max_c {
+            return false;
+        }
+        if sr == er {
+            col >= sc && col <= ec
+        } else if row == sr {
+            col >= sc
+        } else if row == er {
+            col <= ec
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScreenSnapshot {
+    pub width: u16,
+    pub height: u16,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl ScreenSnapshot {
+    pub fn capture_from_buffer(&mut self, buf: &ratatui::buffer::Buffer) {
+        let area = *buf.area();
+        self.width = area.width;
+        self.height = area.height;
+        self.rows.clear();
+        self.rows.reserve(area.height as usize);
+        for y in 0..area.height {
+            let mut row = Vec::with_capacity(area.width as usize);
+            for x in 0..area.width {
+                let sym = buf
+                    .cell((area.x + x, area.y + y))
+                    .map(|c| c.symbol().to_string())
+                    .unwrap_or_else(|| " ".to_string());
+                row.push(sym);
+            }
+            self.rows.push(row);
+        }
+    }
+
+    /// Extract the exact rendered text inside a `TextSelection` (clamped to its pane if any).
+    pub fn extract_selection(&self, sel: &TextSelection) -> String {
+        if self.rows.is_empty() || self.width == 0 {
+            return String::new();
+        }
+        let ((sc, sr), (ec, er)) = sel.normalized();
+        let (pane_left, pane_right_incl) = if let Some(p) = sel.pane {
+            let l = p.x.min(self.width.saturating_sub(1));
+            let r = p
+                .x
+                .saturating_add(p.width)
+                .saturating_sub(1)
+                .min(self.width.saturating_sub(1));
+            (l, r)
+        } else {
+            (0, self.width.saturating_sub(1))
+        };
+
+        let mut lines = Vec::new();
+        for row_idx in sr..=er.min(self.height.saturating_sub(1)) {
+            let Some(row_cells) = self.rows.get(row_idx as usize) else {
+                continue;
+            };
+            let (col_start, col_end) = if sr == er {
+                (sc.max(pane_left), ec.min(pane_right_incl))
+            } else if row_idx == sr {
+                (sc.max(pane_left), pane_right_incl)
+            } else if row_idx == er {
+                (pane_left, ec.min(pane_right_incl))
+            } else {
+                (pane_left, pane_right_incl)
+            };
+            if col_start > col_end {
+                lines.push(String::new());
+                continue;
+            }
+            let mut line = String::new();
+            for col in col_start..=col_end {
+                if let Some(sym) = row_cells.get(col as usize) {
+                    line.push_str(sym);
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+
+        // Trim trailing completely-blank lines while preserving intentional internal spacing
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    /// Extract all visible on-screen text inside `rect`, trimming trailing whitespace cleanly.
+    pub fn extract_rect(&self, rect: Rect) -> String {
+        if self.rows.is_empty() || rect.width == 0 || rect.height == 0 {
+            return String::new();
+        }
+        let x1 = rect.x.min(self.width);
+        let x2 = rect.x.saturating_add(rect.width).min(self.width);
+        let y1 = rect.y.min(self.height);
+        let y2 = rect.y.saturating_add(rect.height).min(self.height);
+        let mut lines = Vec::new();
+        for y in y1..y2 {
+            let Some(row_cells) = self.rows.get(y as usize) else {
+                continue;
+            };
+            let mut line = String::new();
+            for x in x1..x2 {
+                if let Some(sym) = row_cells.get(x as usize) {
+                    line.push_str(sym);
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        while lines.first().is_some_and(|l| l.is_empty()) {
+            lines.remove(0);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+}
+
 pub struct App {
     pub should_quit: bool,
     pub pending_external_editor: Option<(PathBuf, usize)>,
@@ -194,6 +360,10 @@ pub struct App {
     pub modal: ModalOverlay,
     pub status_msg: String,
     pub click_regions: RefCell<Vec<ClickRegion>>,
+    pub copy_panes: RefCell<Vec<CopyPane>>,
+    pub last_screen: RefCell<ScreenSnapshot>,
+    pub mouse_down_pos: Option<(u16, u16)>,
+    pub selection: Option<TextSelection>,
 
     // Vault tab state
     pub tree_cursor: usize,
@@ -283,6 +453,10 @@ impl App {
                 "Welcome to Orbit KB — [V] switch vault · / search · : commands · ? help",
             ),
             click_regions: RefCell::new(Vec::new()),
+            copy_panes: RefCell::new(Vec::new()),
+            last_screen: RefCell::new(ScreenSnapshot::default()),
+            mouse_down_pos: None,
+            selection: None,
             tree_cursor: 0,
             tree_filter: String::new(),
             filtering_tree: false,
@@ -364,6 +538,7 @@ impl App {
 
     pub fn clear_click_regions(&self) {
         self.click_regions.borrow_mut().clear();
+        self.copy_panes.borrow_mut().clear();
     }
 
     pub fn register_click_region(&self, rect: Rect, target: ClickTarget) {
@@ -372,6 +547,151 @@ impl App {
                 .borrow_mut()
                 .push(ClickRegion { rect, target });
         }
+    }
+
+    pub fn register_copy_pane(&self, rect: Rect, is_primary: bool) {
+        if rect.width > 0 && rect.height > 0 {
+            self.copy_panes
+                .borrow_mut()
+                .push(CopyPane { rect, is_primary });
+        }
+    }
+
+    pub fn capture_screen_buffer(&self, buf: &ratatui::buffer::Buffer) {
+        self.last_screen.borrow_mut().capture_from_buffer(buf);
+    }
+
+    fn pane_at(&self, col: u16, row: u16) -> Option<Rect> {
+        self.copy_panes
+            .borrow()
+            .iter()
+            .rev()
+            .find(|p| {
+                col >= p.rect.x
+                    && col < p.rect.x.saturating_add(p.rect.width)
+                    && row >= p.rect.y
+                    && row < p.rect.y.saturating_add(p.rect.height)
+            })
+            .map(|p| p.rect)
+    }
+
+    fn primary_copy_pane(&self) -> Option<Rect> {
+        let panes = self.copy_panes.borrow();
+        panes
+            .iter()
+            .rev()
+            .find(|p| p.is_primary)
+            .or_else(|| panes.last())
+            .map(|p| p.rect)
+    }
+
+    pub fn perform_clipboard_copy(&mut self, text: &str, label: &str) {
+        if text.is_empty() {
+            self.status_msg = "Nothing to copy.".to_string();
+            return;
+        }
+        let line_count = text.lines().count().max(1);
+        let char_count = text.chars().count();
+        match copy_to_system_clipboard(text, self.config.server.osc52_clipboard) {
+            Ok(backend) => {
+                self.status_msg = format!(
+                    "✓ Copied {} ({} chars, {} line{}) via {}",
+                    label,
+                    char_count,
+                    line_count,
+                    if line_count == 1 { "" } else { "s" },
+                    backend
+                );
+            }
+            Err(e) => {
+                self.status_msg = format!("Clipboard error: {}", e);
+            }
+        }
+    }
+
+    /// Copy the active mouse drag selection (if any), else copy the currently visible primary pane as displayed on screen!
+    pub fn copy_selection_or_visible(&mut self) {
+        if let Some(sel) = self.selection {
+            if sel.is_non_empty() {
+                let text = self.last_screen.borrow().extract_selection(&sel);
+                self.perform_clipboard_copy(&text, "selection");
+                return;
+            }
+        }
+        if let Some(rect) = self.primary_copy_pane() {
+            let text = self.last_screen.borrow().extract_rect(rect);
+            self.perform_clipboard_copy(&text, "visible view");
+        } else {
+            let snap = self.last_screen.borrow();
+            let full = Rect::new(0, 0, snap.width, snap.height);
+            let text = snap.extract_rect(full);
+            drop(snap);
+            self.perform_clipboard_copy(&text, "screen");
+        }
+    }
+
+    /// Build the exact full rendered text of the active view as it appears on screen!
+    pub fn render_all_as_displayed(&self) -> (&'static str, String) {
+        if let Some(ed) = &self.editor {
+            return ("entire editor buffer", ed.text());
+        }
+
+        if matches!(self.tab, ActiveTab::Note | ActiveTab::Vault) {
+            if let Some(doc) = &self.parsed_note {
+                let render_w = self
+                    .primary_copy_pane()
+                    .map(|r| r.width.saturating_sub(2) as usize)
+                    .unwrap_or(84)
+                    .max(40);
+                let mut lc = 0usize;
+                let lines = render_parsed_document(
+                    doc,
+                    render_w,
+                    &self.theme,
+                    self.config.border_style,
+                    &self.icons(),
+                    &self.vault,
+                    None,
+                    &mut lc,
+                    0,
+                );
+                let mut rendered_rows: Vec<String> = lines
+                    .into_iter()
+                    .map(|line| {
+                        let s: String = line
+                            .spans
+                            .into_iter()
+                            .map(|sp| sp.content.into_owned())
+                            .collect();
+                        s.trim_end().to_string()
+                    })
+                    .collect();
+                while rendered_rows.first().is_some_and(|l| l.is_empty()) {
+                    rendered_rows.remove(0);
+                }
+                while rendered_rows.last().is_some_and(|l| l.is_empty()) {
+                    rendered_rows.pop();
+                }
+                return ("all rendered note content", rendered_rows.join("\n"));
+            }
+        }
+
+        if let Some(rect) = self.primary_copy_pane() {
+            (
+                "all visible view content",
+                self.last_screen.borrow().extract_rect(rect),
+            )
+        } else {
+            let snap = self.last_screen.borrow();
+            let full = Rect::new(0, 0, snap.width, snap.height);
+            ("entire screen", snap.extract_rect(full))
+        }
+    }
+
+    /// Copy ALL content of the active document/view exactly as it appears on screen!
+    pub fn copy_all_as_displayed(&mut self) {
+        let (label, text) = self.render_all_as_displayed();
+        self.perform_clipboard_copy(&text, label);
     }
 
     pub fn icons(&self) -> IconSet {
@@ -895,11 +1215,8 @@ impl App {
         let base_url = self.config.effective_base_url(actual_addr.as_deref());
         let direct_url = self.transfer_reg.share_url(&base_url, &entry);
         let portal_url = self.transfer_reg.portal_url(&base_url);
-        let copied_osc52 = if self.config.server.osc52_clipboard {
-            copy_to_osc52_clipboard(&direct_url).is_ok()
-        } else {
-            false
-        };
+        let copied_osc52 =
+            copy_to_system_clipboard(&direct_url, self.config.server.osc52_clipboard).is_ok();
         self.status_msg = format!("⇩ Shared '{}' -> {}", entry.download_name, direct_url);
         self.modal = ModalOverlay::SharePopup {
             entry,
@@ -910,8 +1227,13 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Global Ctrl+C quit safety
+        // Global Ctrl+C: if user has a drag-selected text range, copy it instead of quitting!
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if self.selection.is_some_and(|s| s.is_non_empty()) {
+                self.copy_selection_or_visible();
+                self.selection = None;
+                return;
+            }
             self.should_quit = true;
             return;
         }
@@ -984,6 +1306,18 @@ impl App {
             }
             KeyCode::Char('V') => {
                 self.open_vault_picker(false);
+                return;
+            }
+            KeyCode::Char('y') => {
+                self.copy_selection_or_visible();
+                return;
+            }
+            KeyCode::Char('Y') => {
+                self.copy_all_as_displayed();
+                return;
+            }
+            KeyCode::Esc if self.selection.is_some() => {
+                self.selection = None;
                 return;
             }
             KeyCode::Char('/') => {
@@ -1079,15 +1413,15 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent, area_width: u16, _area_height: u16) {
-        if !matches!(self.modal, ModalOverlay::None) {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                // Click outside or dismiss simple modals via Esc; leave modal open unless handled
-            }
-            return;
-        }
-
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                self.mouse_down_pos = Some((mouse.column, mouse.row));
+                self.selection = None;
+
+                if !matches!(self.modal, ModalOverlay::None) {
+                    return;
+                }
+
                 // Hit-test exact rendered click regions in reverse paint order (topmost wins!)
                 let hit = {
                     let regions = self.click_regions.borrow();
@@ -1106,7 +1440,44 @@ impl App {
                 if let Some(target) = hit {
                     self.activate_click_target(target);
                 }
+                return;
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let anchor = self.mouse_down_pos.unwrap_or((mouse.column, mouse.row));
+                let pane = self
+                    .selection
+                    .and_then(|s| s.pane)
+                    .or_else(|| self.pane_at(anchor.0, anchor.1));
+                self.selection = Some(TextSelection {
+                    anchor,
+                    focus: (mouse.column, mouse.row),
+                    active_drag: true,
+                    pane,
+                });
+                return;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.mouse_down_pos = None;
+                if let Some(mut sel) = self.selection {
+                    sel.active_drag = false;
+                    if sel.is_non_empty() {
+                        self.selection = Some(sel);
+                        let text = self.last_screen.borrow().extract_selection(&sel);
+                        self.perform_clipboard_copy(&text, "selection");
+                    } else {
+                        self.selection = None;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if !matches!(self.modal, ModalOverlay::None) {
+            return;
+        }
+
+        match mouse.kind {
             MouseEventKind::ScrollDown => match self.tab {
                 ActiveTab::Vault => {
                     if mouse.column < (area_width * 32 / 100) {
@@ -1797,10 +2168,27 @@ impl App {
                     }
                     return;
                 }
-                KeyCode::Char('y') | KeyCode::Char('r') => {
+                KeyCode::Char('r') => {
                     if let Some(ed) = &mut self.editor {
                         ed.redo();
                     }
+                    return;
+                }
+                KeyCode::Char('y') => {
+                    if self.selection.is_some_and(|s| s.is_non_empty()) {
+                        self.copy_selection_or_visible();
+                    } else if let Some(line) = self
+                        .editor
+                        .as_ref()
+                        .and_then(|e| e.lines.get(e.cursor_row))
+                        .cloned()
+                    {
+                        self.perform_clipboard_copy(&line, "current line");
+                    }
+                    return;
+                }
+                KeyCode::Char('a') => {
+                    self.copy_all_as_displayed();
                     return;
                 }
                 KeyCode::Char('q') => {
@@ -1912,17 +2300,19 @@ impl App {
                         }
                         ('d', KeyCode::Char('d')) => {
                             let yanked = ed.delete_current_line();
-                            if self.config.server.osc52_clipboard {
-                                let _ = copy_to_osc52_clipboard(&yanked);
-                            }
+                            let _ = copy_to_system_clipboard(
+                                &yanked,
+                                self.config.server.osc52_clipboard,
+                            );
                         }
                         ('y', KeyCode::Char('y')) => {
                             let line = ed.lines[ed.cursor_row].clone();
                             ed.yank_buffer = Some(line.clone());
-                            if self.config.server.osc52_clipboard {
-                                let _ = copy_to_osc52_clipboard(&line);
-                            }
-                            self.status_msg = "Yanked line".to_string();
+                            let _ = copy_to_system_clipboard(
+                                &line,
+                                self.config.server.osc52_clipboard,
+                            );
+                            self.status_msg = "✓ Copied line to clipboard".to_string();
                         }
                         _ => {}
                     }
@@ -2641,12 +3031,7 @@ impl App {
                     let addr = self.transfer_reg.actual_addr();
                     let base = self.config.effective_base_url(addr.as_deref());
                     let url = self.transfer_reg.share_url(&base, s);
-                    let ok = copy_to_osc52_clipboard(&url).is_ok();
-                    self.status_msg = if ok {
-                        format!("Copied via OSC 52: {}", url)
-                    } else {
-                        url
-                    };
+                    self.perform_clipboard_copy(&url, "download link");
                 }
             }
             KeyCode::Char('x') if self.transfer_focus_shares => {
@@ -2662,8 +3047,7 @@ impl App {
                 let addr = self.transfer_reg.actual_addr();
                 let base = self.config.effective_base_url(addr.as_deref());
                 let portal = self.transfer_reg.portal_url(&base);
-                let _ = copy_to_osc52_clipboard(&portal);
-                self.status_msg = format!("Copied Web Portal URL (OSC 52): {}", portal);
+                self.perform_clipboard_copy(&portal, "Web Portal URL");
             }
             _ => {}
         }
@@ -2857,7 +3241,9 @@ impl App {
             } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
                 KeyCode::Char('c') => {
-                    copied_osc52 = copy_to_osc52_clipboard(&direct_url).is_ok();
+                    copied_osc52 =
+                        copy_to_system_clipboard(&direct_url, self.config.server.osc52_clipboard)
+                            .is_ok();
                     self.modal = ModalOverlay::SharePopup {
                         entry,
                         direct_url,
@@ -2866,8 +3252,11 @@ impl App {
                     };
                 }
                 KeyCode::Char('p') => {
-                    let _ = copy_to_osc52_clipboard(&portal_url);
-                    self.status_msg = format!("Copied Portal URL: {}", portal_url);
+                    let _ = copy_to_system_clipboard(
+                        &portal_url,
+                        self.config.server.osc52_clipboard,
+                    );
+                    self.status_msg = format!("✓ Copied Portal URL: {}", portal_url);
                 }
                 _ => {
                     self.modal = ModalOverlay::SharePopup {
@@ -3718,6 +4107,12 @@ views:
             }
             "install" | "install-launcher" => {
                 self.trigger_install_launcher();
+            }
+            "copy" | "yank" => {
+                self.copy_selection_or_visible();
+            }
+            "copy-all" | "yank-all" | "cp-all" => {
+                self.copy_all_as_displayed();
             }
             "tunnel" | "tunnel-url" => {
                 self.complete_input_action(InputAction::SetPublicUrl, arg);

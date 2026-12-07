@@ -700,8 +700,8 @@ fn infer_ext_from_mime(ct: &str) -> &'static str {
     }
 }
 
-/// Copy text directly to the SSH client's system clipboard using OSC 52 escape sequences!
-/// Includes automatic `tmux` DCS passthrough wrapping if running inside `tmux`!
+/// Copy text directly to the SSH client's system clipboard using OSC 52 escape sequences.
+/// Includes automatic `tmux` DCS passthrough wrapping if running inside `tmux`.
 pub fn copy_to_osc52_clipboard(text: &str) -> Result<()> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
     let mut stdout = std::io::stdout().lock();
@@ -712,6 +712,102 @@ pub fn copy_to_osc52_clipboard(text: &str) -> Result<()> {
     }
     stdout.flush()?;
     Ok(())
+}
+
+/// Cross-platform clipboard copy that works everywhere:
+/// - macOS: native `pbcopy` (works in Terminal.app, iTerm2, Ghostty, etc.)
+/// - Windows: UTF-8 PowerShell `Set-Clipboard` with `clip.exe` fallback
+/// - Linux: `wl-copy` (Wayland), `xclip`, `xsel`, or WSL `clip.exe`
+/// - SSH sessions: ALSO sends OSC 52 so the remote client's clipboard receives it too!
+pub fn copy_to_system_clipboard(text: &str, allow_osc52: bool) -> Result<&'static str> {
+    if std::env::var("ORBIT_NO_CLIPBOARD").is_ok() {
+        return Ok("mock");
+    }
+
+    let in_ssh = std::env::var("SSH_CONNECTION").is_ok() || std::env::var("SSH_TTY").is_ok();
+    let mut native_backend: Option<&'static str> = None;
+
+    // Prefer native OS clipboard when not purely headless/SSH (or even in SSH if local display exists)
+    #[cfg(target_os = "macos")]
+    {
+        if !in_ssh && pipe_to_cmd("pbcopy", &[], text).is_ok() {
+            native_backend = Some("pbcopy");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if pipe_to_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [System.Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+            ],
+            text,
+        )
+        .is_ok()
+        {
+            native_backend = Some("Set-Clipboard");
+        } else if pipe_to_cmd("clip", &[], text).is_ok() {
+            native_backend = Some("clip");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !in_ssh {
+            if pipe_to_cmd("wl-copy", &[], text).is_ok() {
+                native_backend = Some("wl-copy");
+            } else if pipe_to_cmd("xclip", &["-selection", "clipboard"], text).is_ok() {
+                native_backend = Some("xclip");
+            } else if pipe_to_cmd("xsel", &["--clipboard", "--input"], text).is_ok() {
+                native_backend = Some("xsel");
+            } else if pipe_to_cmd("clip.exe", &[], text).is_ok() {
+                native_backend = Some("clip.exe");
+            }
+        }
+    }
+
+    // Over SSH or if no native clipboard tool succeeded, emit OSC 52!
+    if in_ssh || (native_backend.is_none() && allow_osc52) {
+        if allow_osc52 && copy_to_osc52_clipboard(text).is_ok() {
+            return Ok(native_backend.unwrap_or("OSC 52"));
+        }
+    }
+
+    if let Some(backend) = native_backend {
+        return Ok(backend);
+    }
+
+    // Last-resort fallback on macOS even inside SSH (local Mac clipboard)
+    #[cfg(target_os = "macos")]
+    if pipe_to_cmd("pbcopy", &[], text).is_ok() {
+        return Ok("pbcopy");
+    }
+
+    Err(anyhow!(
+        "No clipboard backend available (install wl-copy/xclip on Linux or enable OSC 52)"
+    ))
+}
+
+fn pipe_to_cmd(program: &str, args: &[&str], text: &str) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow!("{} exited with {}", program, status))
+    }
 }
 
 /// Build a standard PKZIP (`.zip`) archive in memory from any directory!

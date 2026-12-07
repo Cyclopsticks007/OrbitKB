@@ -91,6 +91,7 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
             app.theme.title_style(tree_focused),
         ));
     let tree_inner = tree_block.inner(left_split[0]);
+    app.register_copy_pane(tree_inner, false);
 
     let tree_list = List::new(items)
         .highlight_style(
@@ -207,6 +208,7 @@ fn draw_vault_right_preview(f: &mut Frame, area: Rect, app: &App) {
             app.theme.title_style(false),
         ));
     let inner = preview_block.inner(area);
+    app.register_copy_pane(inner, true);
     f.render_widget(preview_block, area);
 
     match kind {
