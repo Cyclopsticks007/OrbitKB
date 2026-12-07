@@ -149,13 +149,66 @@ impl AppConfig {
     pub fn save_global(&self) -> Result<PathBuf> {
         let path = Self::global_config_path()
             .context("Could not determine home/config directory")?;
+        Self::write_toml_file(&path, self)?;
+        Ok(path)
+    }
+
+    fn write_toml_file(path: &Path, cfg: &AppConfig) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create {}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&path, body).with_context(|| format!("Failed to write {}", path.display()))?;
-        Ok(path)
+        let body = toml::to_string_pretty(cfg).context("Failed to serialize config")?;
+        let tmp = path.with_extension("toml.tmp");
+        if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Copy all user appearance, editor, update, and folder preferences from `other`.
+    pub fn copy_preferences_from(&mut self, other: &AppConfig) {
+        self.theme = other.theme.clone();
+        self.border_style = other.border_style;
+        self.icon_set = other.icon_set;
+        self.compact_mode = other.compact_mode;
+        self.vim_mode = other.vim_mode;
+        self.auto_format_tables_on_save = other.auto_format_tables_on_save;
+        self.show_line_numbers = other.show_line_numbers;
+        self.show_backlinks_panel = other.show_backlinks_panel;
+        self.daily_notes_folder = other.daily_notes_folder.clone();
+        self.attachments_folder = other.attachments_folder.clone();
+        self.auto_check_updates = other.auto_check_updates;
+        if other.vaults_home.is_some() {
+            self.vaults_home = other.vaults_home.clone();
+        }
+        if other.update_repo.is_some() {
+            self.update_repo = other.update_repo.clone();
+        }
+        self.server = other.server.clone();
+    }
+
+    /// Save all user preferences to `~/.config/orbit-kb/config.toml` while preserving
+    /// the global vault library (`vaults`, `default_vault`, `recent_vaults`).
+    pub fn save_preferences_globally(&self) -> Result<PathBuf> {
+        let mut global = Self::load_global();
+        global.copy_preferences_from(self);
+        global.save_global()
+    }
+
+    /// Persist settings globally (`~/.config/orbit-kb/config.toml`) AND into the active vault
+    /// (skipping the temporary onboarding staging dir).
+    pub fn persist_everywhere(&self, vault_root: &Path) -> Result<PathBuf> {
+        let global_path = self.save_preferences_globally()?;
+        let staging = Self::onboarding_staging_dir();
+        let is_staging = vault_root.canonicalize().ok() == staging.canonicalize().ok()
+            || vault_root == staging;
+        if !is_staging && vault_root.is_dir() {
+            let _ = self.save_to_vault(vault_root);
+        }
+        Ok(global_path)
     }
 
     pub fn vault_config_path(vault_root: &Path) -> PathBuf {
@@ -163,32 +216,58 @@ impl AppConfig {
     }
 
     pub fn load(vault_root: &Path) -> Self {
-        let global_cfg = Self::load_global();
-        let vault_cfg = Self::vault_config_path(vault_root);
-        if vault_cfg.exists() {
-            if let Ok(raw) = fs::read_to_string(&vault_cfg) {
-                if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
-                    if cfg.default_vault.is_none() {
-                        cfg.default_vault = global_cfg.default_vault.clone();
-                    }
-                    if cfg.recent_vaults.is_empty() {
-                        cfg.recent_vaults = global_cfg.recent_vaults.clone();
-                    }
-                    if cfg.vaults.is_empty() {
-                        cfg.vaults = global_cfg.vaults.clone();
-                    }
-                    if cfg.vaults_home.is_none() {
-                        cfg.vaults_home = global_cfg.vaults_home.clone();
-                    }
-                    if cfg.update_repo.is_none() {
-                        cfg.update_repo = global_cfg.update_repo.clone();
-                    }
-                    cfg.apply_env_overrides();
-                    return cfg;
+        let global_path = Self::global_config_path();
+        Self::load_from_paths(global_path.as_deref(), vault_root)
+    }
+
+    /// Load merged config where `~/.config/orbit-kb/config.toml` is authoritative for global
+    /// appearance & editor preferences (so theme/border/icons never snap back when switching
+    /// vaults or relaunching), while per-vault `.orbit-kb/config.toml` supplies vault-specific
+    /// folder/remote settings if set.
+    pub fn load_from_paths(global_path: Option<&Path>, vault_root: &Path) -> Self {
+        let global_exists = global_path.map(|p| p.exists()).unwrap_or(false);
+        let global_cfg = global_path
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| toml::from_str::<AppConfig>(&raw).ok());
+
+        let vault_path = Self::vault_config_path(vault_root);
+        let vault_cfg = fs::read_to_string(&vault_path)
+            .ok()
+            .and_then(|raw| toml::from_str::<AppConfig>(&raw).ok());
+
+        let mut cfg = match (global_exists, global_cfg, vault_cfg) {
+            (true, Some(mut g), Some(v)) => {
+                // Global config owns UI/appearance/editor preferences & vault library.
+                // Honor vault-specific folder/remote overrides only when non-default.
+                let defaults = AppConfig::default();
+                if v.daily_notes_folder != defaults.daily_notes_folder
+                    && g.daily_notes_folder == defaults.daily_notes_folder
+                {
+                    g.daily_notes_folder = v.daily_notes_folder;
                 }
+                if v.attachments_folder != defaults.attachments_folder
+                    && g.attachments_folder == defaults.attachments_folder
+                {
+                    g.attachments_folder = v.attachments_folder;
+                }
+                if v.server.enabled && !g.server.enabled {
+                    g.server.enabled = true;
+                }
+                if v.server.public_url.is_some() && g.server.public_url.is_none() {
+                    g.server.public_url = v.server.public_url;
+                }
+                if v.server.ssh_host_hint.is_some() && g.server.ssh_host_hint.is_none() {
+                    g.server.ssh_host_hint = v.server.ssh_host_hint;
+                }
+                g
             }
-        }
-        global_cfg
+            (_, Some(g), None) => g,
+            (_, None, Some(v)) => v,
+            _ => Self::default(),
+        };
+
+        cfg.apply_env_overrides();
+        cfg
     }
 
     fn apply_env_overrides(&mut self) {
@@ -306,12 +385,7 @@ impl AppConfig {
             global.default_vault = Some(resolved_str.clone());
             self.default_vault = Some(resolved_str.clone());
         }
-        global.theme = self.theme.clone();
-        global.border_style = self.border_style;
-        global.icon_set = self.icon_set;
-        if self.vaults_home.is_some() {
-            global.vaults_home = self.vaults_home.clone();
-        }
+        global.copy_preferences_from(self);
 
         self.vaults = global.vaults.clone();
         self.recent_vaults = global.recent_vaults.clone();
@@ -376,12 +450,7 @@ impl AppConfig {
 
     pub fn save_to_vault(&self, vault_root: &Path) -> Result<PathBuf> {
         let path = Self::vault_config_path(vault_root);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
-        }
-        let body = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&path, body).with_context(|| format!("Failed to write {}", path.display()))?;
+        Self::write_toml_file(&path, self)?;
         Ok(path)
     }
 
@@ -723,4 +792,75 @@ pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
     }
 
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("orbit-cfg-test-{}-{}", tag, nanos))
+    }
+
+    #[test]
+    fn global_appearance_settings_persist_even_when_vault_has_older_defaults() {
+        let root = unique_tmp_dir("persist");
+        let global_path = root.join("global-config.toml");
+        let vault_root = root.join("MyVault");
+        fs::create_dir_all(&vault_root).unwrap();
+
+        // Vault has older baseline defaults saved from initial creation
+        let baseline = AppConfig::default();
+        baseline.save_to_vault(&vault_root).unwrap();
+
+        // User changes theme, border style, icons, compact mode, etc. globally
+        let mut custom = AppConfig::default();
+        custom.theme = "Tokyo Night".to_string();
+        custom.border_style = BorderKind::Double;
+        custom.icon_set = IconKind::Nerd;
+        custom.compact_mode = true;
+        custom.vim_mode = false;
+        custom.show_backlinks_panel = false;
+        custom.auto_format_tables_on_save = false;
+        custom.auto_check_updates = false;
+        AppConfig::write_toml_file(&global_path, &custom).unwrap();
+
+        // Relaunching into the vault MUST preserve all saved global preferences!
+        let reloaded = AppConfig::load_from_paths(Some(&global_path), &vault_root);
+        assert_eq!(reloaded.theme, "Tokyo Night");
+        assert_eq!(reloaded.border_style, BorderKind::Double);
+        assert_eq!(reloaded.icon_set, IconKind::Nerd);
+        assert!(reloaded.compact_mode);
+        assert!(!reloaded.vim_mode);
+        assert!(!reloaded.show_backlinks_panel);
+        assert!(!reloaded.auto_format_tables_on_save);
+        assert!(!reloaded.auto_check_updates);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn border_and_icon_kinds_cycle_and_roundtrip_toml() {
+        for &b in &BorderKind::ALL {
+            assert_eq!(b.next().prev(), b);
+            let mut cfg = AppConfig::default();
+            cfg.border_style = b;
+            let raw = toml::to_string_pretty(&cfg).unwrap();
+            let parsed: AppConfig = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.border_style, b);
+        }
+        for &i in &IconKind::ALL {
+            assert_eq!(i.next().prev(), i);
+            let mut cfg = AppConfig::default();
+            cfg.icon_set = i;
+            let raw = toml::to_string_pretty(&cfg).unwrap();
+            let parsed: AppConfig = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.icon_set, i);
+        }
+    }
 }

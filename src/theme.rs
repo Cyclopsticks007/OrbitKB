@@ -26,6 +26,11 @@ impl BorderKind {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&b| b == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             BorderKind::Rounded => "Rounded",
@@ -138,6 +143,11 @@ impl IconKind {
     pub fn next(self) -> Self {
         let idx = Self::ALL.iter().position(|&i| i == self).unwrap_or(0);
         Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&i| i == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 
     pub fn label(self) -> &'static str {

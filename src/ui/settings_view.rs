@@ -4,7 +4,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, ClickTarget};
+use crate::app::{App, ClickTarget, format_path_with_tilde};
+use crate::config::AppConfig;
 use crate::launcher::check_install_status;
 use crate::theme::Theme;
 use crate::update::UpdateStatus;
@@ -86,7 +87,7 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
         .border_style(app.theme.border_style(true))
         .style(Style::default().bg(app.theme.bg_panel))
         .title(Span::styled(
-            " ⚙ Vault & Appearance Settings (Click or h/l · [V] Switch Vault · [s] Save) ",
+            " ⚙ Vault & Appearance Settings (Auto-saved · Click or h/l · [V] Vaults) ",
             app.theme.title_style(true),
         ));
     let s_inner = settings_block.inner(left_rows[0]);
@@ -176,7 +177,12 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(Span::styled(
-            "  CLI: `orbit` · `orbit daily` · `orbit vault` · `orbit up` · `orbit doctor`",
+            format!(
+                "  Saved in: {}",
+                AppConfig::global_config_path()
+                    .map(|p| format_path_with_tilde(&p))
+                    .unwrap_or_else(|| "~/.config/orbit-kb/config.toml".to_string())
+            ),
             Style::default().fg(app.theme.fg_muted),
         )),
     ];
@@ -214,9 +220,10 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
     }
 
     // Right: Built-in Orbit Theme Gallery & Swatch Preview
+    let themes = Theme::built_in();
     let mut gallery_lines = vec![
         Line::from(Span::styled(
-            " Built-in Themes ([t] / [T] cycle anywhere):",
+            " Built-in Themes (Click or [t]/[T] — auto-saved):",
             Style::default()
                 .fg(app.theme.fg)
                 .add_modifier(Modifier::BOLD),
@@ -224,7 +231,7 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
         Line::from(""),
     ];
 
-    for th in Theme::built_in() {
+    for th in &themes {
         let active = th.name == app.theme.name;
         gallery_lines.push(Line::from(vec![
             Span::styled(
@@ -253,15 +260,25 @@ pub fn draw_settings_tab(f: &mut Frame, area: Rect, app: &App) {
         ]));
     }
 
-    let gallery = Paragraph::new(gallery_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(border_type)
-            .border_style(app.theme.border_style(false))
-            .style(Style::default().bg(app.theme.bg_panel))
-            .title(Span::styled(" Theme Palette ", app.theme.title_style(false))),
-    );
+    let gallery_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(false))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(" Theme Palette ", app.theme.title_style(false)));
+    let gallery_inner = gallery_block.inner(cols[1]);
+    let gallery = Paragraph::new(gallery_lines).block(gallery_block);
     f.render_widget(gallery, cols[1]);
+
+    for (idx, th) in themes.iter().enumerate() {
+        let row_y = gallery_inner.y + 2 + idx as u16;
+        if row_y < gallery_inner.y + gallery_inner.height {
+            app.register_click_region(
+                Rect::new(gallery_inner.x, row_y, gallery_inner.width, 1),
+                ClickTarget::SelectTheme(th.name.to_string()),
+            );
+        }
+    }
 }
 
 fn bool_pill(v: bool) -> String {

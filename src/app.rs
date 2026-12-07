@@ -323,6 +323,7 @@ pub enum ClickTarget {
     TransferFileRow(usize),
     ToggleRemoteServer,
     SettingRow(usize),
+    SelectTheme(String),
     TriggerUpdateAction,
     TriggerInstallLauncher,
 }
@@ -1194,11 +1195,16 @@ impl App {
         self.status_msg = format!("◎ Opened vault: {}", self.vault.root.display());
     }
 
+    /// Persist all user settings globally (`~/.config/orbit-kb/config.toml`) and to the active vault.
+    pub fn persist_settings(&self) -> Result<PathBuf> {
+        self.config.persist_everywhere(&self.vault.root)
+    }
+
     pub fn toggle_remote_server(&mut self) {
         if self.config.server.enabled {
             self.config.server.enabled = false;
             self.transfer_reg.stop_server();
-            let _ = self.config.save_to_vault(&self.vault.root);
+            let _ = self.persist_settings();
             self.status_msg = "SSH & Remote Transfer server disabled (local-only mode).".to_string();
         } else {
             self.config.server.enabled = true;
@@ -1206,7 +1212,7 @@ impl App {
                 self.transfer_reg.clone(),
                 self.config.server.bind_addr.clone(),
             );
-            let _ = self.config.save_to_vault(&self.vault.root);
+            let _ = self.persist_settings();
             self.status_msg = format!(
                 "Starting optional SSH & Remote Transfer server on {}...",
                 self.config.server.bind_addr
@@ -1537,19 +1543,22 @@ impl App {
                 let next = Theme::next_name(self.theme.name);
                 self.config.theme = next.to_string();
                 self.theme = Theme::by_name(next);
-                self.status_msg = format!("Theme → {}", self.theme.name);
+                let _ = self.persist_settings();
+                self.status_msg = format!("Theme → {} (saved)", self.theme.name);
                 return;
             }
             KeyCode::Char('T') => {
                 let prev = Theme::prev_name(self.theme.name);
                 self.config.theme = prev.to_string();
                 self.theme = Theme::by_name(prev);
-                self.status_msg = format!("Theme → {}", self.theme.name);
+                let _ = self.persist_settings();
+                self.status_msg = format!("Theme → {} (saved)", self.theme.name);
                 return;
             }
             KeyCode::Char('i') => {
                 self.config.icon_set = self.config.icon_set.next();
-                self.status_msg = format!("Icons → {}", self.config.icon_set.label());
+                let _ = self.persist_settings();
+                self.status_msg = format!("Icons → {} (saved)", self.config.icon_set.label());
                 return;
             }
             KeyCode::Char('D') if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -1865,6 +1874,13 @@ impl App {
                 self.settings_cursor = idx;
                 self.adjust_setting(true);
             }
+            ClickTarget::SelectTheme(name) => {
+                let chosen = Theme::by_name(&name);
+                self.config.theme = chosen.name.to_string();
+                self.theme = chosen;
+                let _ = self.persist_settings();
+                self.status_msg = format!("Theme → {} (saved)", self.theme.name);
+            }
             ClickTarget::TriggerUpdateAction => {
                 self.trigger_update_action();
             }
@@ -2143,6 +2159,15 @@ impl App {
             }
             KeyCode::Char('b') => {
                 self.config.show_backlinks_panel = !self.config.show_backlinks_panel;
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Backlinks drawer → {} (saved)",
+                    if self.config.show_backlinks_panel {
+                        "Shown"
+                    } else {
+                        "Hidden"
+                    }
+                );
             }
             KeyCode::Tab => {
                 if link_count > 0 {
@@ -3115,7 +3140,7 @@ impl App {
             }
             KeyCode::Char('O') => {
                 self.config.server.osc52_clipboard = !self.config.server.osc52_clipboard;
-                let _ = self.config.save_to_vault(&self.vault.root);
+                let _ = self.persist_settings();
                 self.status_msg = format!(
                     "OSC 52 SSH Clipboard → {}",
                     if self.config.server.osc52_clipboard {
@@ -3242,8 +3267,7 @@ impl App {
                 self.adjust_setting(false);
             }
             KeyCode::Char('s') => {
-                let _ = self.config.record_vault_selection(&self.vault.root);
-                match self.config.save_to_vault(&self.vault.root) {
+                match self.persist_settings() {
                     Ok(p) => self.status_msg = format!("✓ Saved settings to {}", p.display()),
                     Err(e) => self.status_msg = format!("Config save error: {}", e),
                 }
@@ -3271,24 +3295,77 @@ impl App {
                 };
                 self.config.theme = next.to_string();
                 self.theme = Theme::by_name(next);
+                let _ = self.persist_settings();
+                self.status_msg = format!("Theme → {} (saved)", self.theme.name);
             }
             2 => {
-                self.config.border_style = self.config.border_style.next();
+                self.config.border_style = if forward {
+                    self.config.border_style.next()
+                } else {
+                    self.config.border_style.prev()
+                };
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Border Style → {} (saved)",
+                    self.config.border_style.label()
+                );
             }
             3 => {
-                self.config.icon_set = self.config.icon_set.next();
+                self.config.icon_set = if forward {
+                    self.config.icon_set.next()
+                } else {
+                    self.config.icon_set.prev()
+                };
+                let _ = self.persist_settings();
+                self.status_msg = format!("Icon Set → {} (saved)", self.config.icon_set.label());
             }
             4 => {
                 self.config.compact_mode = !self.config.compact_mode;
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Compact Mode → {} (saved)",
+                    if self.config.compact_mode {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
             }
             5 => {
                 self.config.vim_mode = !self.config.vim_mode;
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Editor Vim Keys → {} (saved)",
+                    if self.config.vim_mode {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
             }
             6 => {
                 self.config.auto_format_tables_on_save = !self.config.auto_format_tables_on_save;
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Auto-Format Tables → {} (saved)",
+                    if self.config.auto_format_tables_on_save {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
             }
             7 => {
                 self.config.show_backlinks_panel = !self.config.show_backlinks_panel;
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Backlinks Drawer → {} (saved)",
+                    if self.config.show_backlinks_panel {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
             }
             8 => {
                 self.modal = ModalOverlay::InputDialog {
@@ -3308,10 +3385,15 @@ impl App {
             }
             10 => {
                 self.config.auto_check_updates = !self.config.auto_check_updates;
-                let mut global = AppConfig::load_global();
-                global.auto_check_updates = self.config.auto_check_updates;
-                let _ = global.save_global();
-                let _ = self.config.save_to_vault(&self.vault.root);
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Auto-Check Updates → {} (saved)",
+                    if self.config.auto_check_updates {
+                        "Enabled"
+                    } else {
+                        "Disabled"
+                    }
+                );
             }
             _ => {}
         }
@@ -3695,10 +3777,7 @@ impl App {
                 }
                 KeyCode::Char('d') | KeyCode::Char('D') => {
                     self.config.auto_check_updates = false;
-                    let mut global = AppConfig::load_global();
-                    global.auto_check_updates = false;
-                    let _ = global.save_global();
-                    let _ = self.config.save_to_vault(&self.vault.root);
+                    let _ = self.persist_settings();
                     self.status_msg =
                         "Disabled auto update checks on launch (re-enable anytime in 5 Settings)."
                             .to_string();
@@ -4436,38 +4515,44 @@ views:
                     self.config.server.public_url = Some(clean.clone());
                     self.status_msg = format!("Cloudflare Tunnel public URL → {}", clean);
                 }
-                let _ = self.config.save_to_vault(&self.vault.root);
+                let _ = self.persist_settings();
             }
             InputAction::SetBindAddr => {
                 self.config.server.bind_addr = val.to_string();
-                let _ = self.config.save_to_vault(&self.vault.root);
+                let _ = self.persist_settings();
                 if self.config.server.enabled {
                     spawn_transfer_server(
                         self.transfer_reg.clone(),
                         self.config.server.bind_addr.clone(),
                     );
                 }
-                self.status_msg = format!("Remote bind address → {}", val);
+                self.status_msg = format!("Remote bind address → {} (saved)", val);
             }
             InputAction::SetSshHost => {
                 if val.is_empty() {
                     self.config.server.ssh_host_hint = None;
-                    self.status_msg = "Cleared SSH host hint.".to_string();
+                    self.status_msg = "Cleared SSH host hint (saved).".to_string();
                 } else {
                     self.config.server.ssh_host_hint = Some(val.to_string());
-                    self.status_msg = format!("SSH host hint → {}", val);
+                    self.status_msg = format!("SSH host hint → {} (saved)", val);
                 }
-                let _ = self.config.save_to_vault(&self.vault.root);
+                let _ = self.persist_settings();
             }
             InputAction::SetDailyFolder => {
                 self.config.daily_notes_folder = val.trim_matches('/').to_string();
-                let _ = self.config.save_to_vault(&self.vault.root);
-                self.status_msg = format!("Daily notes folder → {}", self.config.daily_notes_folder);
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Daily notes folder → {} (saved)",
+                    self.config.daily_notes_folder
+                );
             }
             InputAction::SetAttachmentsFolder => {
                 self.config.attachments_folder = val.trim_matches('/').to_string();
-                let _ = self.config.save_to_vault(&self.vault.root);
-                self.status_msg = format!("Attachments folder → {}", self.config.attachments_folder);
+                let _ = self.persist_settings();
+                self.status_msg = format!(
+                    "Attachments folder → {} (saved)",
+                    self.config.attachments_folder
+                );
             }
             InputAction::AddCanvasNode => {
                 if let Some((rel, doc)) = &mut self.active_canvas {
@@ -4627,7 +4712,8 @@ views:
                     self.config.theme = chosen.name.to_string();
                     self.theme = chosen;
                 }
-                self.status_msg = format!("Theme → {}", self.theme.name);
+                let _ = self.persist_settings();
+                self.status_msg = format!("Theme → {} (saved)", self.theme.name);
             }
             "fetch" | "dl-url" => {
                 if arg.is_empty() {
