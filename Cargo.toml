@@ -1,6 +1,6 @@
 [package]
 name = "orbit-kb"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 description = "Orbit Knowledge Base — Fast terminal-native Second Brain & Obsidian vault companion built with Rust and Ratatui"
 license = "MIT"
@@ -27,7 +27,7 @@ percent-encoding = "2.3"
 rand = "0.9"
 ratatui = "0.29"
 regex = "1.12"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "system-proxy"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -36,3 +36,13 @@ toml = "0.8"
 unicode-width = "0.2"
 url = "2.5"
 walkdir = "2.5"
+
+# Use OS-native TLS on macOS (Security.framework / Keychain) and Windows (SChannel)
+# so corporate Root CAs and MDM trust profiles work out of the box.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+
+# On Linux/other Unix, use rustls with both OS native roots (/etc/ssl/certs) and webpki roots
+# so binaries stay portable without linking system OpenSSL.
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }

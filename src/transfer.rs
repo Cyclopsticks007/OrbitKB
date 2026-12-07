@@ -551,10 +551,7 @@ async fn fetch_url_impl(
     if !matches!(parsed_url.scheme(), "http" | "https") {
         return Err(anyhow!("Only http:// and https:// URLs are supported"));
     }
-    let client = reqwest::Client::builder()
-        .user_agent(format!("orbit-kb/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = crate::update::build_http_client(30)?;
 
     let resp = client
         .get(parsed_url.clone())

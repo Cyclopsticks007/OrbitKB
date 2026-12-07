@@ -106,6 +106,39 @@ pub fn candidate_asset_names() -> Result<(Vec<String>, &'static str)> {
     }
 }
 
+/// Build an HTTP client that honors OS-native TLS/Keychain certificates, system proxy
+/// settings, and any custom corporate CA bundle configured via standard environment variables.
+pub fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+
+    for var in [
+        "ORBIT_CA_CERT",
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
+        if let Ok(path) = std::env::var(var) {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(pem) = fs::read(trimmed) {
+                if let Ok(certs) = reqwest::Certificate::from_pem_bundle(&pem) {
+                    for cert in certs {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                } else if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                    builder = builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
+
+    builder.build().context("Failed to initialize HTTP client")
+}
+
 /// Non-printing async check for the TUI (never writes to stdout while Ratatui owns the screen).
 pub async fn check_latest_release(repo: &str) -> UpdateStatus {
     let repo = repo.trim().trim_matches('/');
@@ -115,11 +148,7 @@ pub async fn check_latest_release(repo: &str) -> UpdateStatus {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
-        .timeout(std::time::Duration::from_secs(12))
-        .build()
-    else {
+    let Ok(client) = build_http_client(12) else {
         return UpdateStatus::Error("HTTP client error".to_string());
     };
 
@@ -175,11 +204,7 @@ pub async fn run_self_update(repo: &str, check_only: bool) -> Result<()> {
 
     println!("◎ Orbit KB v{} — checking {} for updates...", CURRENT_VERSION, repo);
 
-    let client = reqwest::Client::builder()
-        .user_agent(format!("orbit-kb/{}", CURRENT_VERSION))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .context("Failed to initialize HTTP client")?;
+    let client = build_http_client(60)?;
 
     let mut req = client
         .get(&api_url)
