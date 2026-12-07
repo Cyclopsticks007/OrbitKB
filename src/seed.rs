@@ -1,7 +1,285 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use chrono::Local;
 use image::{ImageBuffer, Rgba};
 use std::fs;
 use std::path::Path;
+
+use crate::config::AppConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultTemplate {
+    Clean,
+    Blank,
+    Demo,
+}
+
+impl VaultTemplate {
+    pub fn label(self) -> &'static str {
+        match self {
+            VaultTemplate::Clean => "Clean Starter",
+            VaultTemplate::Blank => "Blank Vault",
+            VaultTemplate::Demo => "Full Demo",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            VaultTemplate::Clean => {
+                "Home.md + Notes/, Daily/, Projects/, Attachments/ (standalone Orbit vault)"
+            }
+            VaultTemplate::Blank => {
+                "Empty folder with .orbit-kb/ config — build your own structure from scratch"
+            }
+            VaultTemplate::Demo => {
+                "Rich sample notes, .base database, .canvas board, tables, and wikilinks"
+            }
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            VaultTemplate::Clean => VaultTemplate::Blank,
+            VaultTemplate::Blank => VaultTemplate::Demo,
+            VaultTemplate::Demo => VaultTemplate::Clean,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            VaultTemplate::Clean => VaultTemplate::Demo,
+            VaultTemplate::Blank => VaultTemplate::Clean,
+            VaultTemplate::Demo => VaultTemplate::Blank,
+        }
+    }
+
+    pub fn parse_loose(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "blank" | "empty" => VaultTemplate::Blank,
+            "demo" | "sample" | "showcase" => VaultTemplate::Demo,
+            _ => VaultTemplate::Clean,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportStats {
+    pub files_copied: usize,
+    pub dirs_created: usize,
+    pub notes_copied: usize,
+}
+
+/// Create a brand-new standalone Orbit KB vault independent of Obsidian.
+pub fn create_orbit_vault(root: &Path, vault_name: &str, template: VaultTemplate) -> Result<()> {
+    let display_name = if vault_name.trim().is_empty() {
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Orbit Vault")
+    } else {
+        vault_name.trim()
+    };
+
+    fs::create_dir_all(root)
+        .with_context(|| format!("Failed to create vault directory '{}'", root.display()))?;
+
+    match template {
+        VaultTemplate::Blank => {
+            fs::create_dir_all(root.join("Notes"))?;
+        }
+        VaultTemplate::Clean => {
+            fs::create_dir_all(root.join("Notes"))?;
+            fs::create_dir_all(root.join("Daily"))?;
+            fs::create_dir_all(root.join("Projects"))?;
+            fs::create_dir_all(root.join("Attachments"))?;
+
+            let today = Local::now().format("%Y-%m-%d").to_string();
+            let home_path = root.join("Home.md");
+            if !home_path.exists() {
+                fs::write(
+                    &home_path,
+                    format!(
+                        r#"---
+title: "{name}"
+created: {today}
+tags:
+  - home
+  - orbit
+---
+
+# {name}
+
+Welcome to your standalone **Orbit KB** vault — plain Markdown files stored locally with zero lock-in.
+
+## Quick Shortcuts
+
+| Action | Key |
+| :--- | :--- |
+| New Note (in current folder) | `n` |
+| New Folder | `N` |
+| Edit Note (inline right pane) | `e` |
+| Save Note | `Ctrl+S` |
+| Today's Daily Note | `t` |
+| Fuzzy Search | `/` |
+| Switch / Add / Create Vaults | `V` |
+| Copy Selection / Copy All | Drag or `y` / `Y` |
+
+## Starting Points
+
+- [[Notes/Getting Started]]
+"#,
+                        name = display_name,
+                        today = today
+                    ),
+                )?;
+            }
+
+            let guide_path = root.join("Notes/Getting Started.md");
+            if !guide_path.exists() {
+                fs::write(
+                    &guide_path,
+                    format!(
+                        r#"---
+title: Getting Started
+created: {today}
+tags:
+  - guide
+  - orbit
+---
+
+# Getting Started with {name}
+
+Everything in Orbit KB is standard Markdown (`.md`), YAML frontmatter, wikilinks (`[[Home]]`), `.base` views, and `.canvas` boards.
+
+## Organizing Your Vault
+
+- **Folders**: Press `N` in the Vault Explorer to create a folder anywhere, or select a folder and press `n` to create a note directly inside it.
+- **Links**: Type `[[Note Name]]` to connect ideas — press `4` to explore them in the Mind Map & Knowledge Graph.
+- **Tables**: Press `F` (or `Ctrl+T` in the editor) to auto-format Markdown tables.
+- **Multiple Vaults**: Press `V` anytime to switch vaults, link another folder, bring an external vault into Orbit, or create a new vault.
+"#,
+                        name = display_name,
+                        today = today
+                    ),
+                )?;
+            }
+        }
+        VaultTemplate::Demo => {
+            seed_sample_vault(root)?;
+        }
+    }
+
+    // Write standalone `.orbit-kb/config.toml` marker so Orbit recognizes it independently of Obsidian
+    let cfg_path = AppConfig::vault_config_path(root);
+    if !cfg_path.exists() {
+        let cfg = AppConfig::load_global();
+        cfg.save_to_vault(root)?;
+    }
+
+    Ok(())
+}
+
+/// Import (copy) an existing folder or Obsidian vault from another location into Orbit KB.
+pub fn import_vault_into_orbit(
+    source: &Path,
+    dest: &Path,
+    include_obsidian_meta: bool,
+) -> Result<ImportStats> {
+    if !source.is_dir() {
+        bail!("Source folder does not exist: {}", source.display());
+    }
+    let src_canon = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+
+    if dest.exists() {
+        let dest_canon = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+        if dest_canon == src_canon {
+            bail!("Destination is the same folder as the source — use 'Link In-Place' instead.");
+        }
+        if dest_canon.starts_with(&src_canon) {
+            bail!("Destination cannot be inside the source folder.");
+        }
+        let has_entries = fs::read_dir(dest)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(false);
+        if has_entries {
+            bail!(
+                "Destination '{}' already exists and is not empty. Choose a different vault name.",
+                dest.display()
+            );
+        }
+    } else if let Some(parent) = dest.parent() {
+        if parent.exists() {
+            let parent_canon = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+            if parent_canon.starts_with(&src_canon) {
+                bail!("Destination cannot be inside the source folder.");
+            }
+        }
+    }
+
+    fs::create_dir_all(dest)
+        .with_context(|| format!("Failed to create destination '{}'", dest.display()))?;
+
+    let mut stats = ImportStats::default();
+    copy_dir_recursive(&src_canon, dest, include_obsidian_meta, &mut stats)?;
+
+    let cfg_path = AppConfig::vault_config_path(dest);
+    if !cfg_path.exists() {
+        let cfg = AppConfig::load_global();
+        let _ = cfg.save_to_vault(dest);
+    }
+
+    Ok(stats)
+}
+
+fn copy_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    include_obsidian_meta: bool,
+    stats: &mut ImportStats,
+) -> Result<()> {
+    for ent in fs::read_dir(src).with_context(|| format!("Failed reading {}", src.display()))? {
+        let ent = ent?;
+        let file_name = ent.file_name();
+        let name_s = file_name.to_string_lossy();
+
+        // Always skip VCS/cache/junk files
+        if matches!(
+            name_s.as_ref(),
+            ".git" | ".DS_Store" | "Thumbs.db" | "desktop.ini" | "node_modules" | ".Trash"
+        ) {
+            continue;
+        }
+        if !include_obsidian_meta && name_s == ".obsidian" {
+            continue;
+        }
+
+        let src_path = ent.path();
+        let dst_path = dst.join(&file_name);
+        let ft = ent.file_type()?;
+
+        if ft.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            stats.dirs_created += 1;
+            copy_dir_recursive(&src_path, &dst_path, include_obsidian_meta, stats)?;
+        } else if ft.is_file() {
+            fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "Failed copying '{}' to '{}'",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+            stats.files_copied += 1;
+            if src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+            {
+                stats.notes_copied += 1;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn seed_sample_vault(root: &Path) -> Result<()> {
     fs::create_dir_all(root.join("Projects"))?;
@@ -425,4 +703,91 @@ views:
     img.save(root.join("Attachments/orbit-badge.png"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{expand_tilde, list_subdirectories};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!("orbit-kb-test-{}-{}", tag, nanos))
+    }
+
+    #[test]
+    fn creates_standalone_clean_and_blank_orbit_vaults_without_obsidian() {
+        let root = unique_tmp_dir("standalone");
+        let clean = root.join("Work Brain");
+        create_orbit_vault(&clean, "Work Brain", VaultTemplate::Clean).unwrap();
+
+        assert!(clean.join("Home.md").is_file());
+        assert!(clean.join("Notes/Getting Started.md").is_file());
+        assert!(clean.join("Daily").is_dir());
+        assert!(clean.join("Projects").is_dir());
+        assert!(clean.join(".orbit-kb/config.toml").is_file());
+        assert!(!clean.join(".obsidian").exists());
+
+        let blank = root.join("Blank Space");
+        create_orbit_vault(&blank, "Blank Space", VaultTemplate::Blank).unwrap();
+        assert!(blank.join("Notes").is_dir());
+        assert!(blank.join(".orbit-kb/config.toml").is_file());
+        assert!(!blank.join("Home.md").exists());
+        assert!(!blank.join(".obsidian").exists());
+
+        let dirs = list_subdirectories(&root);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.iter().all(|d| d.has_orbit && !d.has_obsidian));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imports_external_vault_and_respects_obsidian_meta_flag() {
+        let root = unique_tmp_dir("import");
+        let src = root.join("ExternalObsidian");
+        fs::create_dir_all(src.join(".obsidian")).unwrap();
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::create_dir_all(src.join("Projects")).unwrap();
+        fs::write(src.join(".obsidian/app.json"), "{}").unwrap();
+        fs::write(src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(src.join("Index.md"), "# Index\n").unwrap();
+        fs::write(src.join("Projects/Plan.md"), "# Plan\n").unwrap();
+
+        // Import as clean standalone Orbit vault (skip .obsidian & .git)
+        let dest_clean = root.join("OrbitVaults/ImportedClean");
+        let stats = import_vault_into_orbit(&src, &dest_clean, false).unwrap();
+        assert_eq!(stats.notes_copied, 2);
+        assert_eq!(stats.files_copied, 2);
+        assert!(dest_clean.join("Index.md").is_file());
+        assert!(dest_clean.join("Projects/Plan.md").is_file());
+        assert!(dest_clean.join(".orbit-kb/config.toml").is_file());
+        assert!(!dest_clean.join(".obsidian").exists());
+        assert!(!dest_clean.join(".git").exists());
+
+        // Import keeping .obsidian metadata
+        let dest_keep = root.join("OrbitVaults/ImportedKeepObsidian");
+        let stats2 = import_vault_into_orbit(&src, &dest_keep, true).unwrap();
+        assert_eq!(stats2.notes_copied, 2);
+        assert!(dest_keep.join(".obsidian/app.json").is_file());
+        assert!(!dest_keep.join(".git").exists());
+
+        // Guard against copying into self or nested child
+        assert!(import_vault_into_orbit(&src, &src, false).is_err());
+        assert!(import_vault_into_orbit(&src, &src.join("Sub"), false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expand_tilde_handles_drag_and_drop_quotes_and_escaped_spaces() {
+        let p = expand_tilde("  '/tmp/My\\ Vault'  ");
+        if !cfg!(windows) {
+            assert_eq!(p, std::path::PathBuf::from("/tmp/My Vault"));
+        }
+    }
 }

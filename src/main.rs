@@ -15,12 +15,14 @@ use std::process::Command;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use orbit_kb::app::{ActiveTab, App};
-use orbit_kb::config::{AppConfig, expand_tilde};
+use orbit_kb::app::{ActiveTab, App, sanitize_vault_folder_name};
+use orbit_kb::config::{AppConfig, discover_obsidian_vaults, expand_tilde};
 use orbit_kb::launcher::{install_self, print_doctor_report, uninstall_self};
 use orbit_kb::markdown::tables::format_markdown_tables;
 use orbit_kb::mindmap::MindMapSubMode;
-use orbit_kb::seed::seed_sample_vault;
+use orbit_kb::seed::{
+    VaultTemplate, create_orbit_vault, import_vault_into_orbit, seed_sample_vault,
+};
 use orbit_kb::theme::Theme;
 use orbit_kb::transfer::{TransferRegistry, spawn_transfer_server};
 use orbit_kb::ui;
@@ -79,9 +81,42 @@ enum Commands {
         /// Path to your Obsidian / Markdown vault folder
         path: PathBuf,
     },
-    /// Launch the interactive Vault Setup / Picker to point Orbit KB at your Obsidian vault
+    /// Launch the interactive Onboarding & Vault Hub (create, link, import, or switch vaults)
     #[command(visible_alias = "vault")]
     Setup,
+    /// List all vaults in your Orbit Library and auto-detected Obsidian / local vaults
+    Vaults,
+    /// Create a brand-new standalone Orbit KB vault independent of Obsidian
+    New {
+        /// Name for the new vault (e.g. "Personal Brain", "Work Notes")
+        name: String,
+        /// Parent directory (defaults to ~/Orbit Vaults)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Starter template: clean, blank, or demo
+        #[arg(long, default_value = "clean")]
+        template: String,
+        /// Create & register the vault without launching the TUI immediately
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Add an existing folder or Obsidian vault from any location (link in-place or --import into Orbit)
+    Add {
+        /// Path to the existing folder or Obsidian vault
+        path: PathBuf,
+        /// Custom display name in Orbit's Vault Library
+        #[arg(long)]
+        name: Option<String>,
+        /// Copy the vault into ~/Orbit Vaults instead of linking in-place
+        #[arg(long)]
+        import: bool,
+        /// When using --import, also copy the .obsidian/ settings folder
+        #[arg(long)]
+        keep_obsidian: bool,
+        /// Register/import the vault without launching the TUI immediately
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Set the default vault folder used whenever you run `orbit` / `orbit-kb` with no path
     SetVault {
         /// Path to your Obsidian / Second Brain vault directory
@@ -173,11 +208,14 @@ async fn main() -> Result<()> {
                 println!("  source ~/.zshrc");
             }
             println!("\nQuick commands ready:");
-            println!("  orbit          Launch Orbit KB (opens Vault Picker on first run)");
-            println!("  orbit vault    Switch or point to your Obsidian vault");
-            println!("  orbit daily    Jump straight to today's Daily Note");
-            println!("  orbit update   Check & install updates from GitHub");
-            println!("  orbit doctor   Verify install & launcher health");
+            println!("  orbit                 Launch Orbit KB (opens Onboarding & Vault Hub on first run)");
+            println!("  orbit vault           Open Vault Hub (switch, create, add, or import vaults)");
+            println!("  orbit new \"My Vault\"  Create a new standalone Orbit vault (no Obsidian needed)");
+            println!("  orbit add <PATH>      Link an existing folder (add --import to bring into Orbit)");
+            println!("  orbit vaults          List your Orbit Library & detected vaults");
+            println!("  orbit daily           Jump straight to today's Daily Note");
+            println!("  orbit update          Check & install updates from GitHub");
+            println!("  orbit doctor          Verify install & launcher health");
             return Ok(());
         }
         Some(Commands::Uninstall) => {
@@ -201,6 +239,106 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Setup) => {
             force_vault_picker = true;
+        }
+        Some(Commands::Vaults) => {
+            let discovered = discover_obsidian_vaults();
+            let global = AppConfig::load_global();
+            println!("◎ Orbit KB Vault Library");
+            println!("  Managed folder: {}\n", global.effective_vaults_home().display());
+            if discovered.is_empty() {
+                println!("  No vaults registered or detected yet.");
+                println!("  Create one:  orbit new \"My Vault\"");
+                println!("  Add folder:  orbit add ~/Documents/MyNotes");
+                println!("  Import copy: orbit add ~/Documents/ObsidianVault --import");
+            } else {
+                for (idx, v) in discovered.iter().enumerate() {
+                    let count = match v.note_count {
+                        Some(n) if n >= 500 => " (500+ notes)".to_string(),
+                        Some(1) => " (1 note)".to_string(),
+                        Some(n) => format!(" ({} notes)", n),
+                        None => String::new(),
+                    };
+                    println!("  {}. {} [{}]{}", idx + 1, v.name, v.source, count);
+                    println!("     {}", v.path.display());
+                }
+            }
+            return Ok(());
+        }
+        Some(Commands::New {
+            name,
+            path,
+            template,
+            no_open,
+        }) => {
+            let mut global_cfg = AppConfig::load_global();
+            let parent = path
+                .map(|p| expand_tilde(&p.to_string_lossy()))
+                .unwrap_or_else(|| global_cfg.effective_vaults_home());
+            let folder = sanitize_vault_folder_name(&name);
+            let dest = parent.join(&folder);
+            let tpl = VaultTemplate::parse_loose(&template);
+            create_orbit_vault(&dest, &name, tpl)?;
+            global_cfg.register_vault(Some(&name), &dest, "orbit", true)?;
+            println!(
+                "◎ Created standalone {} Orbit vault '{}' at:",
+                tpl.label(),
+                name
+            );
+            println!("  {}", dest.display());
+            if no_open {
+                println!("  Launch anytime with: orbit");
+                return Ok(());
+            }
+            explicit_vault = Some(dest);
+        }
+        Some(Commands::Add {
+            path,
+            name,
+            import,
+            keep_obsidian,
+            no_open,
+        }) => {
+            let src = expand_tilde(&path.to_string_lossy());
+            if !src.is_dir() {
+                anyhow::bail!("Folder not found: {}", src.display());
+            }
+            let mut global_cfg = AppConfig::load_global();
+            let display_name = name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| {
+                    src.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Orbit Vault")
+                        .to_string()
+                });
+            let target_path = if import {
+                let dest = global_cfg
+                    .effective_vaults_home()
+                    .join(sanitize_vault_folder_name(&display_name));
+                let stats = import_vault_into_orbit(&src, &dest, keep_obsidian)?;
+                global_cfg.register_vault(Some(&display_name), &dest, "imported", true)?;
+                println!(
+                    "◎ Brought '{}' into Orbit ({} notes, {} files copied):",
+                    display_name, stats.notes_copied, stats.files_copied
+                );
+                println!("  {}", dest.display());
+                dest
+            } else {
+                let kind = if src.join(".obsidian").is_dir() {
+                    "obsidian"
+                } else {
+                    "linked"
+                };
+                global_cfg.register_vault(Some(&display_name), &src, kind, true)?;
+                println!("◎ Added '{}' to Orbit Library (linked in-place):", display_name);
+                println!("  {}", src.display());
+                src
+            };
+            if no_open {
+                println!("  Launch anytime with: orbit");
+                return Ok(());
+            }
+            explicit_vault = Some(target_path);
         }
         Some(Commands::Daily { path }) => {
             if path.is_some() {
@@ -381,12 +519,13 @@ fn resolve_vault_with_first_run(explicit: Option<PathBuf>) -> Result<(PathBuf, b
         }
     }
 
-    // No explicit or saved vault yet: open clean first-run Vault Picker!
+    // No explicit or saved vault yet: open clean first-run Onboarding & Vault Hub!
+    // Use demo-vault if present in CWD, otherwise a tiny empty staging directory so we never scan $HOME.
     let demo = PathBuf::from("./demo-vault");
     if demo.exists() {
         return Ok((demo, true));
     }
-    Ok((std::env::current_dir()?, true))
+    Ok((AppConfig::onboarding_staging_dir(), true))
 }
 
 async fn run_tui(app: &mut App) -> Result<()> {
@@ -551,8 +690,17 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
         }
         "settings" => app.tab = ActiveTab::Settings,
         "remote" | "ssh" | "transfers" | "dl" => app.tab = ActiveTab::Transfers,
-        "setup" | "picker" => {
+        "setup" | "picker" | "onboarding" => {
             app.open_vault_picker(true);
+        }
+        "create-vault" | "new-vault" => {
+            app.open_create_vault_modal();
+        }
+        "add-vault" => {
+            app.open_add_vault_modal(false);
+        }
+        "import-vault" => {
+            app.open_add_vault_modal(true);
         }
         "update-dialog" | "update" => {
             app.modal = orbit_kb::app::ModalOverlay::UpdateDialog {
@@ -594,22 +742,25 @@ fn print_keymap_reference() {
         r#"◎ Orbit Knowledge Base — Quick Commands & Keymap Reference
 
 QUICK CLI COMMANDS (`orbit` or `orbit-kb`)
-  orbit                Launch Orbit KB (opens Vault Picker on first run)
-  orbit <PATH>         Open a specific Obsidian / Markdown vault
-  orbit vault          Open interactive Vault Picker
-  orbit daily          Jump straight into today's Daily Note
-  orbit update (up)    Download, verify SHA-256, and update to latest GitHub release
-  orbit check          Check if an update is available
-  orbit install        Install `orbit` into PATH & create macOS `Orbit KB.app` Spotlight launcher
-  orbit uninstall      Cleanly remove binary & launcher (never touches your vaults)
-  orbit doctor         Check PATH, launcher, active vault, and update status
-  orbit remote         Launch with optional SSH & HTTP File Transfer enabled
+  orbit                 Launch Orbit KB (opens Onboarding & Vault Hub on first run)
+  orbit <PATH>          Open a specific Obsidian / Markdown vault
+  orbit vault           Open Onboarding & Vault Hub (switch, create, add, or import)
+  orbit vaults          List your Orbit Library & auto-detected vaults
+  orbit new <NAME>      Create a standalone Orbit vault (--template clean|blank|demo)
+  orbit add <PATH>      Link an existing folder (--import copies it into ~/Orbit Vaults)
+  orbit daily           Jump straight into today's Daily Note
+  orbit update (up)     Download, verify SHA-256, and update to latest GitHub release
+  orbit check           Check if an update is available
+  orbit install         Install `orbit` into PATH & create macOS `Orbit KB.app` Spotlight launcher
+  orbit uninstall       Cleanly remove binary & launcher (never touches your vaults)
+  orbit doctor          Check PATH, launcher, active vault, and update status
+  orbit remote          Launch with optional SSH & HTTP File Transfer enabled
 
 IN-APP GLOBAL SHORTCUTS
-  1..6                 Switch Tabs (1 Vault, 2 Note, 3 Bases, 4 Mind Map, 5 Settings, 6 Remote)
-  V / :vault           Switch or point Orbit KB to any Obsidian vault folder
-  /                    Fuzzy Search (titles, YAML aliases, #tags, headings, full text)
-  :                    Command Palette (:vault, :daily, :update, :install, :fmt, :fmt-all, :remote, :q)
+  1..6                  Switch Tabs (1 Vault, 2 Note, 3 Bases, 4 Mind Map, 5 Settings, 6 Remote)
+  V / :vault            Open Orbit Vault Hub (switch, create standalone, link, or import vaults)
+  /                     Fuzzy Search (titles, YAML aliases, #tags, headings, full text)
+  :                     Command Palette (:vault, :new-vault, :add-vault, :import-vault, :daily, :update, :q)
   t / T / i            Cycle Orbit themes / icon sets (Unicode / Nerd Fonts / ASCII)
   Alt+D                Open or create today's Daily Note
   Alt+Left / Bksp      Navigate backward in [[Wikilink]] history

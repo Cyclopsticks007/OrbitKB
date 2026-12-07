@@ -10,11 +10,34 @@ use crate::theme::{BorderKind, IconKind};
 /// Can be overridden via `ORBIT_UPDATE_REPO` env var or `update_repo` in config.toml.
 pub const DEFAULT_UPDATE_REPO: &str = "Cyclopsticks007/OrbitKB";
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisteredVault {
+    pub name: String,
+    pub path: String,
+    #[serde(default = "default_vault_kind")]
+    pub kind: String,
+}
+
+fn default_vault_kind() -> String {
+    "orbit".to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct VaultChoice {
     pub name: String,
     pub path: PathBuf,
     pub source: String,
+    pub is_registered: bool,
+    pub note_count: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntryInfo {
+    pub name: String,
+    pub path: PathBuf,
+    pub has_obsidian: bool,
+    pub has_orbit: bool,
+    pub has_markdown: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +45,10 @@ pub struct VaultChoice {
 pub struct AppConfig {
     pub default_vault: Option<String>,
     pub recent_vaults: Vec<String>,
+    /// Managed library of vaults registered in Orbit KB (created, linked, or imported).
+    pub vaults: Vec<RegisteredVault>,
+    /// Default parent folder for newly created and imported Orbit vaults (defaults to `~/Orbit Vaults`).
+    pub vaults_home: Option<String>,
     pub theme: String,
     pub border_style: BorderKind,
     pub icon_set: IconKind,
@@ -54,6 +81,8 @@ impl Default for AppConfig {
         Self {
             default_vault: None,
             recent_vaults: Vec::new(),
+            vaults: Vec::new(),
+            vaults_home: None,
             theme: "Orbit Dark".to_string(),
             border_style: BorderKind::Rounded,
             icon_set: IconKind::Unicode,
@@ -145,6 +174,12 @@ impl AppConfig {
                     if cfg.recent_vaults.is_empty() {
                         cfg.recent_vaults = global_cfg.recent_vaults.clone();
                     }
+                    if cfg.vaults.is_empty() {
+                        cfg.vaults = global_cfg.vaults.clone();
+                    }
+                    if cfg.vaults_home.is_none() {
+                        cfg.vaults_home = global_cfg.vaults_home.clone();
+                    }
                     if cfg.update_repo.is_none() {
                         cfg.update_repo = global_cfg.update_repo.clone();
                     }
@@ -187,25 +222,156 @@ impl AppConfig {
             .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string())
     }
 
-    /// Record a vault path as default & most recent in `~/.config/orbit-kb/config.toml`.
-    pub fn record_vault_selection(&mut self, vault_path: &Path) -> Result<PathBuf> {
+    /// Default parent folder for newly created and imported Orbit vaults (`~/Orbit Vaults`).
+    pub fn effective_vaults_home(&self) -> PathBuf {
+        if let Some(custom) = &self.vaults_home {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return expand_tilde(trimmed);
+            }
+        }
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Orbit Vaults")
+    }
+
+    /// Empty lightweight directory used only as a backdrop during first-run onboarding
+    /// so Orbit KB never scans the user's entire home directory before they pick a vault.
+    pub fn onboarding_staging_dir() -> PathBuf {
+        let base = Self::global_config_path()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(".onboarding-staging");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Register (or update) a vault in Orbit's persistent library (`~/.config/orbit-kb/config.toml`).
+    pub fn register_vault(
+        &mut self,
+        name: Option<&str>,
+        vault_path: &Path,
+        kind: &str,
+        set_default: bool,
+    ) -> Result<PathBuf> {
+        let resolved = vault_path
+            .canonicalize()
+            .unwrap_or_else(|_| vault_path.to_path_buf());
+        let resolved_str = resolved.display().to_string();
+        let display_name = name
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| {
+                resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Orbit Vault")
+                    .to_string()
+            });
+
+        let mut global = Self::load_global();
+
+        if let Some(existing) = global.vaults.iter_mut().find(|v| {
+            expand_tilde(&v.path)
+                .canonicalize()
+                .unwrap_or_else(|_| expand_tilde(&v.path))
+                == resolved
+        }) {
+            if name.map(|n| !n.trim().is_empty()).unwrap_or(false) {
+                existing.name = display_name.clone();
+            }
+            if !kind.is_empty() && existing.kind == "recent" {
+                existing.kind = kind.to_string();
+            }
+        } else {
+            global.vaults.insert(
+                0,
+                RegisteredVault {
+                    name: display_name,
+                    path: resolved_str.clone(),
+                    kind: if kind.is_empty() {
+                        "orbit".to_string()
+                    } else {
+                        kind.to_string()
+                    },
+                },
+            );
+        }
+
+        global.recent_vaults.retain(|p| p != &resolved_str);
+        global.recent_vaults.insert(0, resolved_str.clone());
+        global.recent_vaults.truncate(12);
+
+        if set_default {
+            global.default_vault = Some(resolved_str.clone());
+            self.default_vault = Some(resolved_str.clone());
+        }
+        global.theme = self.theme.clone();
+        global.border_style = self.border_style;
+        global.icon_set = self.icon_set;
+        if self.vaults_home.is_some() {
+            global.vaults_home = self.vaults_home.clone();
+        }
+
+        self.vaults = global.vaults.clone();
+        self.recent_vaults = global.recent_vaults.clone();
+        global.save_global()
+    }
+
+    /// Remove a vault from Orbit's library & recents without touching files on disk.
+    pub fn remove_vault(&mut self, vault_path: &Path) -> Result<bool> {
         let resolved = vault_path
             .canonicalize()
             .unwrap_or_else(|_| vault_path.to_path_buf());
         let resolved_str = resolved.display().to_string();
 
-        self.default_vault = Some(resolved_str.clone());
-        self.recent_vaults.retain(|p| p != &resolved_str);
-        self.recent_vaults.insert(0, resolved_str.clone());
-        self.recent_vaults.truncate(8);
-
         let mut global = Self::load_global();
-        global.default_vault = Some(resolved_str.clone());
-        global.recent_vaults = self.recent_vaults.clone();
-        global.theme = self.theme.clone();
-        global.border_style = self.border_style;
-        global.icon_set = self.icon_set;
-        global.save_global()
+        let before_v = global.vaults.len();
+        let before_r = global.recent_vaults.len();
+
+        global.vaults.retain(|v| {
+            let p = expand_tilde(&v.path);
+            let c = p.canonicalize().unwrap_or(p);
+            c != resolved && v.path != resolved_str
+        });
+        global.recent_vaults.retain(|r| {
+            let p = expand_tilde(r);
+            let c = p.canonicalize().unwrap_or(p);
+            c != resolved && r != &resolved_str
+        });
+        if let Some(def) = &global.default_vault {
+            let p = expand_tilde(def);
+            let c = p.canonicalize().unwrap_or(p);
+            if c == resolved || def == &resolved_str {
+                global.default_vault = global
+                    .vaults
+                    .first()
+                    .map(|v| v.path.clone())
+                    .or_else(|| global.recent_vaults.first().cloned());
+            }
+        }
+
+        let removed = global.vaults.len() < before_v || global.recent_vaults.len() < before_r;
+        if removed {
+            global.save_global()?;
+            self.vaults = global.vaults;
+            self.recent_vaults = global.recent_vaults;
+            self.default_vault = global.default_vault;
+        }
+        Ok(removed)
+    }
+
+    /// Record a vault path as default & most recent in `~/.config/orbit-kb/config.toml`.
+    pub fn record_vault_selection(&mut self, vault_path: &Path) -> Result<PathBuf> {
+        let kind = if vault_path.join(".orbit-kb").is_dir() && !vault_path.join(".obsidian").is_dir()
+        {
+            "orbit"
+        } else if vault_path.join(".obsidian").is_dir() {
+            "obsidian"
+        } else {
+            "linked"
+        };
+        self.register_vault(None, vault_path, kind, true)
     }
 
     pub fn save_to_vault(&self, vault_root: &Path) -> Result<PathBuf> {
@@ -231,13 +397,20 @@ impl AppConfig {
     }
 }
 
-/// Expand leading `~` or `~/` to the user's home directory.
+/// Expand leading `~` or `~/` (and `~\` on Windows), stripping drag-and-drop quotes & `\ ` escapes.
 pub fn expand_tilde(input: &str) -> PathBuf {
-    let trimmed = input.trim().trim_matches('"').trim_matches('\'');
+    let mut trimmed = input.trim().trim_matches('"').trim_matches('\'').to_string();
+    // macOS Finder drag-and-drop into Terminal escapes spaces as `\ `
+    if !cfg!(windows) && trimmed.contains("\\ ") {
+        trimmed = trimmed.replace("\\ ", " ");
+    }
     if trimmed == "~" {
         return dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
     }
-    if let Some(rest) = trimmed.strip_prefix("~/") {
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
@@ -245,40 +418,231 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Automatically detect existing Obsidian vaults and recent Orbit vaults (read-only).
+/// Fast bounded count of Markdown notes in a vault (capped at 500 to keep UI instant).
+fn quick_note_count(root: &Path) -> Option<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut visited_dirs = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || visited_dirs > 120 || count >= 500 {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let name = ent.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') || name_s == "node_modules" || name_s == "target" {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push((p, depth + 1));
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+            {
+                count += 1;
+                if count >= 500 {
+                    break;
+                }
+            }
+        }
+    }
+    Some(count)
+}
+
+/// List visible subdirectories of `dir` for the interactive folder browser.
+pub fn list_subdirectories(dir: &Path) -> Vec<DirEntryInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let has_obsidian = p.join(".obsidian").is_dir();
+        let has_orbit = p.join(".orbit-kb").is_dir();
+        let has_markdown = fs::read_dir(&p)
+            .ok()
+            .map(|rd| {
+                rd.flatten().take(40).any(|child| {
+                    child
+                        .path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("md"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        out.push(DirEntryInfo {
+            name,
+            path: p,
+            has_obsidian,
+            has_orbit,
+            has_markdown,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Tab-complete a partial directory path entered by the user (preserves `~/` prefix if used).
+pub fn complete_directory_path(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Some("~/".to_string());
+    }
+    let uses_tilde = raw.starts_with("~/") || raw == "~";
+    let expanded = expand_tilde(raw);
+    let (parent, prefix) = if raw.ends_with('/') || raw.ends_with('\\') {
+        (expanded, String::new())
+    } else {
+        let parent = expanded
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let prefix = expanded
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        (parent, prefix)
+    };
+
+    let entries = list_subdirectories(&parent);
+    let matches: Vec<&DirEntryInfo> = entries
+        .iter()
+        .filter(|e| e.name.to_lowercase().starts_with(&prefix))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+
+    let chosen = matches[0].path.clone();
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    if uses_tilde {
+        if let Some(home) = dirs::home_dir() {
+            if let Ok(rel) = chosen.strip_prefix(&home) {
+                return Some(format!("~{}{}{}", sep, rel.display(), sep));
+            }
+        }
+    }
+    Some(format!("{}{}", chosen.display(), sep))
+}
+
+/// Automatically detect registered Orbit vaults, managed vaults, Obsidian vaults, iCloud vaults, and recents.
 pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
     let mut found: Vec<VaultChoice> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    let mut push_if_valid = |path: PathBuf, source: &str| {
+    let mut push_if_valid = |name_override: Option<String>,
+                             path: PathBuf,
+                             source: &str,
+                             is_registered: bool| {
         if !path.is_dir() {
             return;
         }
         let canon = path.canonicalize().unwrap_or(path);
         if seen.insert(canon.clone()) {
-            let name = canon
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Vault")
-                .to_string();
+            let name = name_override
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| {
+                    canon
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Vault")
+                        .to_string()
+                });
+            let note_count = quick_note_count(&canon);
             found.push(VaultChoice {
                 name,
                 path: canon,
                 source: source.to_string(),
+                is_registered,
+                note_count,
             });
         }
     };
 
-    // 1. Saved default & recent Orbit KB vaults
+    // 1. User's registered Orbit Vault Library (top priority)
     let global = AppConfig::load_global();
-    if let Some(def) = global.default_vault {
-        push_if_valid(expand_tilde(&def), "Default Vault");
-    }
-    for recent in global.recent_vaults {
-        push_if_valid(expand_tilde(&recent), "Recent Vault");
+    let default_canon = global
+        .default_vault
+        .as_deref()
+        .map(expand_tilde)
+        .and_then(|p| p.canonicalize().ok());
+
+    for v in &global.vaults {
+        let p = expand_tilde(&v.path);
+        let is_default = default_canon
+            .as_ref()
+            .map(|d| p.canonicalize().ok().as_ref() == Some(d))
+            .unwrap_or(false);
+        let label = match v.kind.as_str() {
+            "imported" => {
+                if is_default {
+                    "Imported · Default"
+                } else {
+                    "Imported into Orbit"
+                }
+            }
+            "linked" => {
+                if is_default {
+                    "Linked · Default"
+                } else {
+                    "Linked Folder"
+                }
+            }
+            "obsidian" => {
+                if is_default {
+                    "Obsidian · Default"
+                } else {
+                    "Obsidian (Linked)"
+                }
+            }
+            _ => {
+                if is_default {
+                    "Orbit Vault · Default"
+                } else {
+                    "Orbit Vault"
+                }
+            }
+        };
+        push_if_valid(Some(v.name.clone()), p, label, true);
     }
 
-    // 2. Native Obsidian registry (read-only): macOS & Linux standard paths
+    if let Some(def) = &global.default_vault {
+        push_if_valid(None, expand_tilde(def), "Default Vault", true);
+    }
+    for recent in &global.recent_vaults {
+        push_if_valid(None, expand_tilde(recent), "Recent Vault", true);
+    }
+
+    // 2. Managed ~/Orbit Vaults/* folders
+    let vaults_home = global.effective_vaults_home();
+    if let Ok(entries) = fs::read_dir(&vaults_home) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if p.is_dir() && !fname.starts_with('.') {
+                push_if_valid(None, p, "Orbit Vaults Folder", false);
+            }
+        }
+    }
+
+    // 3. Native Obsidian registry (read-only): macOS, Linux, Windows
     let mut obsidian_configs: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
         obsidian_configs.push(
@@ -299,7 +663,7 @@ pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
                 if let Some(vaults_obj) = val.get("vaults").and_then(|v| v.as_object()) {
                     for (_id, entry) in vaults_obj {
                         if let Some(p_str) = entry.get("path").and_then(|p| p.as_str()) {
-                            push_if_valid(PathBuf::from(p_str), "Obsidian Vault");
+                            push_if_valid(None, PathBuf::from(p_str), "Obsidian Vault", false);
                         }
                     }
                 }
@@ -307,13 +671,32 @@ pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
         }
     }
 
-    // 3. Scan common directories (1 level deep) for `.obsidian/` marker folders
+    // 4. iCloud Drive Obsidian vaults on macOS
+    if let Some(home) = dirs::home_dir() {
+        let icloud_obs = home
+            .join("Library")
+            .join("Mobile Documents")
+            .join("iCloud~md~obsidian")
+            .join("Documents");
+        if let Ok(entries) = fs::read_dir(&icloud_obs) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() && !ent.file_name().to_string_lossy().starts_with('.') {
+                    push_if_valid(None, p, "iCloud Obsidian", false);
+                }
+            }
+        }
+    }
+
+    // 5. Scan common directories (1 level deep) for `.obsidian/` or `.orbit-kb/` markers
     let mut search_roots: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
         search_roots.push(home.clone());
         search_roots.push(home.join("Documents"));
+        search_roots.push(home.join("Desktop"));
         search_roots.push(home.join("Obsidian"));
         search_roots.push(home.join("Notes"));
+        search_roots.push(home.join("Developer"));
     }
     if let Some(docs) = dirs::document_dir() {
         search_roots.push(docs);
@@ -322,17 +705,21 @@ pub fn discover_obsidian_vaults() -> Vec<VaultChoice> {
         if let Ok(entries) = fs::read_dir(&root) {
             for ent in entries.flatten() {
                 let p = ent.path();
-                if p.is_dir() && p.join(".obsidian").is_dir() {
-                    push_if_valid(p, "Detected .obsidian");
+                if p.is_dir() {
+                    if p.join(".orbit-kb").is_dir() {
+                        push_if_valid(None, p, "Detected Orbit Vault", false);
+                    } else if p.join(".obsidian").is_dir() {
+                        push_if_valid(None, p, "Detected Obsidian", false);
+                    }
                 }
             }
         }
     }
 
-    // 4. Local ./demo-vault if present
+    // 6. Local ./demo-vault if present
     let demo = PathBuf::from("./demo-vault");
     if demo.is_dir() {
-        push_if_valid(demo, "Sample Vault");
+        push_if_valid(None, demo, "Sample Vault", false);
     }
 
     found

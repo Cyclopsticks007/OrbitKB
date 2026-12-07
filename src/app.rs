@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 use crate::base::{BaseSpec, BaseViewKind, EvaluatedBaseView, evaluate_base_view, parse_base_yaml};
-use crate::config::{AppConfig, VaultChoice, discover_obsidian_vaults, expand_tilde};
+use crate::config::{
+    AppConfig, DirEntryInfo, VaultChoice, complete_directory_path, discover_obsidian_vaults,
+    expand_tilde, list_subdirectories,
+};
 use crate::editor::{EditorMode, TextEditor};
 use crate::launcher::install_self;
 use crate::markdown::tables::format_markdown_tables;
@@ -18,7 +21,7 @@ use crate::mindmap::canvas::CanvasDoc;
 use crate::mindmap::graph::{GraphOptions, KnowledgeGraph};
 use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind_tree};
 use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode};
-use crate::seed::seed_sample_vault;
+use crate::seed::{VaultTemplate, create_orbit_vault, import_vault_into_orbit};
 use crate::theme::{IconSet, Theme};
 use crate::transfer::{
     ShareEntry, TransferEvent, TransferRegistry, copy_to_system_clipboard, spawn_transfer_server,
@@ -103,19 +106,160 @@ pub enum ModalOverlay {
         portal_url: String,
         copied_osc52: bool,
     },
-    VaultPicker {
-        detected: Vec<VaultChoice>,
-        selected: usize,
-        custom_path: String,
-        typing_path: bool,
-        is_first_run: bool,
-    },
+    VaultPicker(VaultHubState),
     UpdateDialog {
         current: String,
         latest: String,
         release_url: String,
         release_notes: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultHubMode {
+    Library,
+    CreateNew,
+    AddOrImport,
+    BrowseDir,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowsePurpose {
+    AddOrImportSource,
+    CreateNewParent,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultHubState {
+    pub mode: VaultHubMode,
+    pub is_first_run: bool,
+    pub detected: Vec<VaultChoice>,
+    pub selected: usize,
+    // Create New Standalone Orbit Vault
+    pub new_name: String,
+    pub new_parent: String,
+    pub new_template: VaultTemplate,
+    pub new_field: usize, // 0 = name, 1 = parent dir, 2 = template
+    // Add Existing Folder or Bring Into Orbit (Import Copy)
+    pub source_path: String,
+    pub display_name: String,
+    pub import_into_orbit: bool,
+    pub keep_obsidian_meta: bool,
+    pub add_field: usize, // 0 = link/import mode, 1 = source path, 2 = display name, 3 = keep .obsidian
+    // Interactive Filesystem Folder Browser
+    pub browse_dir: PathBuf,
+    pub browse_entries: Vec<DirEntryInfo>,
+    pub browse_selected: usize,
+    pub browse_purpose: BrowsePurpose,
+    // Inline status / validation message (message, is_error)
+    pub feedback: Option<(String, bool)>,
+}
+
+impl VaultHubState {
+    pub fn new(vaults_home: &PathBuf, is_first_run: bool) -> Self {
+        let detected = discover_obsidian_vaults();
+        let browse_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let browse_entries = list_subdirectories(&browse_dir);
+        Self {
+            mode: VaultHubMode::Library,
+            is_first_run,
+            detected,
+            selected: 0,
+            new_name: String::new(),
+            new_parent: format_path_with_tilde(vaults_home),
+            new_template: VaultTemplate::Clean,
+            new_field: 0,
+            source_path: String::new(),
+            display_name: String::new(),
+            import_into_orbit: false,
+            keep_obsidian_meta: false,
+            add_field: 1,
+            browse_dir,
+            browse_entries,
+            browse_selected: 0,
+            browse_purpose: BrowsePurpose::AddOrImportSource,
+            feedback: None,
+        }
+    }
+
+    pub fn refresh_detected(&mut self) {
+        self.detected = discover_obsidian_vaults();
+        if self.selected >= self.detected.len() {
+            self.selected = self.detected.len().saturating_sub(1);
+        }
+    }
+
+    pub fn enter_browser(&mut self, start_dir: PathBuf, purpose: BrowsePurpose) {
+        let dir = if start_dir.is_dir() {
+            start_dir
+        } else {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+        };
+        self.browse_dir = dir;
+        self.browse_entries = list_subdirectories(&self.browse_dir);
+        self.browse_selected = 0;
+        self.browse_purpose = purpose;
+        self.feedback = None;
+        self.mode = VaultHubMode::BrowseDir;
+    }
+
+    pub fn navigate_browser(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            self.browse_dir = dir;
+            self.browse_entries = list_subdirectories(&self.browse_dir);
+            self.browse_selected = 0;
+        }
+    }
+
+    pub fn resolved_new_vault_path(&self) -> PathBuf {
+        let parent = expand_tilde(&self.new_parent);
+        let folder = sanitize_vault_folder_name(&self.new_name);
+        parent.join(folder)
+    }
+
+    pub fn resolved_import_dest_path(&self, vaults_home: &PathBuf) -> PathBuf {
+        let fallback_name = expand_tilde(&self.source_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Imported-Vault")
+            .to_string();
+        let chosen_name = if self.display_name.trim().is_empty() {
+            fallback_name
+        } else {
+            self.display_name.trim().to_string()
+        };
+        vaults_home.join(sanitize_vault_folder_name(&chosen_name))
+    }
+}
+
+pub fn format_path_with_tilde(path: &std::path::Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if path == home {
+            return "~".to_string();
+        }
+        if let Ok(rel) = path.strip_prefix(&home) {
+            let sep = if cfg!(windows) { "\\" } else { "/" };
+            return format!("~{}{}", sep, rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+pub fn sanitize_vault_folder_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "My Orbit Vault".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -947,18 +1091,46 @@ impl App {
     }
 
     pub fn open_vault_picker(&mut self, is_first_run: bool) {
-        let detected = discover_obsidian_vaults();
-        let typing_path = detected.is_empty();
-        self.modal = ModalOverlay::VaultPicker {
-            detected,
-            selected: 0,
-            custom_path: String::new(),
-            typing_path,
-            is_first_run,
-        };
+        let home = self.config.effective_vaults_home();
+        let state = VaultHubState::new(&home, is_first_run);
+        self.modal = ModalOverlay::VaultPicker(state);
+    }
+
+    pub fn open_create_vault_modal(&mut self) {
+        let home = self.config.effective_vaults_home();
+        let mut state = VaultHubState::new(&home, false);
+        state.mode = VaultHubMode::CreateNew;
+        state.new_field = 0;
+        self.modal = ModalOverlay::VaultPicker(state);
+    }
+
+    pub fn open_add_vault_modal(&mut self, import_into_orbit: bool) {
+        let home = self.config.effective_vaults_home();
+        let mut state = VaultHubState::new(&home, false);
+        state.mode = VaultHubMode::AddOrImport;
+        state.import_into_orbit = import_into_orbit;
+        state.add_field = 1;
+        self.modal = ModalOverlay::VaultPicker(state);
     }
 
     pub fn switch_vault(&mut self, path: PathBuf, save_as_default: bool) {
+        let kind = if path.join(".orbit-kb").is_dir() && !path.join(".obsidian").is_dir() {
+            "orbit"
+        } else if path.join(".obsidian").is_dir() {
+            "obsidian"
+        } else {
+            "linked"
+        };
+        self.switch_vault_with_meta(path, None, kind, save_as_default);
+    }
+
+    pub fn switch_vault_with_meta(
+        &mut self,
+        path: PathBuf,
+        display_name: Option<&str>,
+        kind: &str,
+        save_as_default: bool,
+    ) {
         if !path.exists() {
             if let Err(e) = std::fs::create_dir_all(&path) {
                 self.status_msg = format!("Could not create vault folder: {}", e);
@@ -979,7 +1151,7 @@ impl App {
             new_cfg.server.enabled = true;
         }
         if save_as_default {
-            let _ = new_cfg.record_vault_selection(&new_vault.root);
+            let _ = new_cfg.register_vault(display_name, &new_vault.root, kind, true);
         }
 
         self.transfer_reg.set_vault_root(new_vault.root.clone());
@@ -3502,153 +3674,8 @@ impl App {
                     }
                 }
             }
-            ModalOverlay::VaultPicker {
-                detected,
-                mut selected,
-                mut custom_path,
-                mut typing_path,
-                is_first_run,
-            } => {
-                if typing_path {
-                    match key.code {
-                        KeyCode::Esc => {
-                            if !detected.is_empty() {
-                                typing_path = false;
-                                self.modal = ModalOverlay::VaultPicker {
-                                    detected,
-                                    selected,
-                                    custom_path,
-                                    typing_path,
-                                    is_first_run,
-                                };
-                            }
-                        }
-                        KeyCode::Tab => {
-                            if !detected.is_empty() {
-                                typing_path = false;
-                            }
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        KeyCode::Enter => {
-                            let trimmed = custom_path.trim();
-                            if !trimmed.is_empty() {
-                                let target = expand_tilde(trimmed);
-                                self.switch_vault(target, true);
-                            } else {
-                                self.modal = ModalOverlay::VaultPicker {
-                                    detected,
-                                    selected,
-                                    custom_path,
-                                    typing_path,
-                                    is_first_run,
-                                };
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            custom_path.pop();
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        KeyCode::Char(c) => {
-                            custom_path.push(c);
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        _ => {
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc => {}
-                        KeyCode::Char('j') | KeyCode::Down => {
-                            if !detected.is_empty() {
-                                selected = (selected + 1) % detected.len();
-                            }
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        KeyCode::Char('k') | KeyCode::Up => {
-                            if !detected.is_empty() {
-                                selected = (selected + detected.len() - 1) % detected.len();
-                            }
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        KeyCode::Tab | KeyCode::Char('p') => {
-                            typing_path = true;
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                        KeyCode::Char('s') => {
-                            let target = dirs::home_dir()
-                                .unwrap_or_else(|| PathBuf::from("."))
-                                .join("Orbit-Vault");
-                            let _ = seed_sample_vault(&target);
-                            self.switch_vault(target, true);
-                        }
-                        KeyCode::Enter => {
-                            if let Some(choice) = detected.get(selected) {
-                                self.switch_vault(choice.path.clone(), true);
-                            } else {
-                                typing_path = true;
-                                self.modal = ModalOverlay::VaultPicker {
-                                    detected,
-                                    selected,
-                                    custom_path,
-                                    typing_path,
-                                    is_first_run,
-                                };
-                            }
-                        }
-                        _ => {
-                            self.modal = ModalOverlay::VaultPicker {
-                                detected,
-                                selected,
-                                custom_path,
-                                typing_path,
-                                is_first_run,
-                            };
-                        }
-                    }
-                }
+            ModalOverlay::VaultPicker(state) => {
+                self.handle_vault_hub_key(state, key);
             }
             ModalOverlay::UpdateDialog {
                 current,
@@ -3683,6 +3710,547 @@ impl App {
                         release_url,
                         release_notes,
                     };
+                }
+            },
+        }
+    }
+
+    fn handle_vault_hub_key(&mut self, mut state: VaultHubState, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match state.mode {
+            VaultHubMode::Library => match key.code {
+                KeyCode::Esc => {
+                    // Close modal cleanly
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !state.detected.is_empty() {
+                        state.selected = (state.selected + 1) % state.detected.len();
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if !state.detected.is_empty() {
+                        state.selected =
+                            (state.selected + state.detected.len() - 1) % state.detected.len();
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    state.mode = VaultHubMode::CreateNew;
+                    state.new_field = 0;
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('p') | KeyCode::Tab => {
+                    state.mode = VaultHubMode::AddOrImport;
+                    state.import_into_orbit = false;
+                    state.add_field = 1;
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') => {
+                    state.mode = VaultHubMode::AddOrImport;
+                    state.import_into_orbit = true;
+                    if let Some(choice) = state.detected.get(state.selected) {
+                        state.source_path = format_path_with_tilde(&choice.path);
+                        state.display_name = choice.name.clone();
+                        state.add_field = 2;
+                    } else {
+                        state.add_field = 1;
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    let start = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                    state.enter_browser(start, BrowsePurpose::AddOrImportSource);
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('s') => {
+                    state.mode = VaultHubMode::CreateNew;
+                    if state.new_name.trim().is_empty() {
+                        state.new_name = "My Orbit Vault".to_string();
+                    }
+                    state.new_template = VaultTemplate::Clean;
+                    state.new_field = 0;
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('x') | KeyCode::Delete => {
+                    if let Some(choice) = state.detected.get(state.selected).cloned() {
+                        if choice.is_registered {
+                            match self.config.remove_vault(&choice.path) {
+                                Ok(true) => {
+                                    state.refresh_detected();
+                                    state.feedback = Some((
+                                        format!(
+                                            "Removed '{}' from Orbit Library (files on disk untouched)",
+                                            choice.name
+                                        ),
+                                        false,
+                                    ));
+                                }
+                                Ok(false) => {
+                                    state.feedback = Some((
+                                        "Vault is auto-detected from disk (not in saved library)"
+                                            .to_string(),
+                                        false,
+                                    ));
+                                }
+                                Err(e) => {
+                                    state.feedback =
+                                        Some((format!("Could not remove vault: {}", e), true));
+                                }
+                            }
+                        } else {
+                            state.feedback = Some((
+                                format!(
+                                    "'{}' is auto-detected on disk (not saved in Orbit Library)",
+                                    choice.name
+                                ),
+                                false,
+                            ));
+                        }
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    state.refresh_detected();
+                    state.feedback = Some((
+                        format!("Refreshed — {} vault(s) found", state.detected.len()),
+                        false,
+                    ));
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Enter | KeyCode::Char('o') => {
+                    if let Some(choice) = state.detected.get(state.selected) {
+                        let kind = if choice.source.to_lowercase().contains("obsidian") {
+                            "obsidian"
+                        } else if choice.source.to_lowercase().contains("import") {
+                            "imported"
+                        } else if choice.source.to_lowercase().contains("orbit") {
+                            "orbit"
+                        } else {
+                            "linked"
+                        };
+                        self.switch_vault_with_meta(
+                            choice.path.clone(),
+                            Some(&choice.name),
+                            kind,
+                            true,
+                        );
+                    } else {
+                        state.mode = VaultHubMode::CreateNew;
+                        state.new_field = 0;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                }
+                _ => {
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+            },
+            VaultHubMode::CreateNew => match key.code {
+                KeyCode::Esc => {
+                    state.mode = VaultHubMode::Library;
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    state.new_field = (state.new_field + 1) % 3;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    state.new_field = (state.new_field + 2) % 3;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('b') if ctrl => {
+                    let start = expand_tilde(&state.new_parent);
+                    let start = if start.is_dir() {
+                        start
+                    } else {
+                        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                    };
+                    state.enter_browser(start, BrowsePurpose::CreateNewParent);
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('u') if ctrl => {
+                    match state.new_field {
+                        0 => state.new_name.clear(),
+                        1 => state.new_parent.clear(),
+                        _ => {}
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Left => {
+                    if state.new_field == 2 {
+                        state.new_template = state.new_template.prev();
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Right => {
+                    if state.new_field == 2 {
+                        state.new_template = state.new_template.next();
+                    } else if state.new_field == 1 {
+                        if let Some(done) = complete_directory_path(&state.new_parent) {
+                            state.new_parent = done;
+                        }
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char(' ') if state.new_field == 2 => {
+                    state.new_template = state.new_template.next();
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('h') if state.new_field == 2 => {
+                    state.new_template = state.new_template.prev();
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('l') if state.new_field == 2 => {
+                    state.new_template = state.new_template.next();
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Backspace => {
+                    match state.new_field {
+                        0 => {
+                            state.new_name.pop();
+                        }
+                        1 => {
+                            state.new_parent.pop();
+                        }
+                        _ => {}
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Enter => {
+                    let display_name = if state.new_name.trim().is_empty() {
+                        "My Orbit Vault".to_string()
+                    } else {
+                        state.new_name.trim().to_string()
+                    };
+                    if state.new_parent.trim().is_empty() {
+                        state.new_parent =
+                            format_path_with_tilde(&self.config.effective_vaults_home());
+                    }
+                    let dest = expand_tilde(&state.new_parent)
+                        .join(sanitize_vault_folder_name(&display_name));
+                    match create_orbit_vault(&dest, &display_name, state.new_template) {
+                        Ok(()) => {
+                            self.switch_vault_with_meta(
+                                dest.clone(),
+                                Some(&display_name),
+                                "orbit",
+                                true,
+                            );
+                            self.status_msg = format!(
+                                "Created standalone {} vault '{}' at {}",
+                                state.new_template.label(),
+                                display_name,
+                                dest.display()
+                            );
+                        }
+                        Err(e) => {
+                            state.feedback = Some((format!("Could not create vault: {}", e), true));
+                            self.modal = ModalOverlay::VaultPicker(state);
+                        }
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    match state.new_field {
+                        0 => state.new_name.push(c),
+                        1 => state.new_parent.push(c),
+                        _ => {}
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                _ => {
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+            },
+            VaultHubMode::AddOrImport => {
+                let field_count = if state.import_into_orbit { 4 } else { 3 };
+                match key.code {
+                    KeyCode::Esc => {
+                        state.mode = VaultHubMode::Library;
+                        state.feedback = None;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        state.add_field = (state.add_field + 1) % field_count;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        state.add_field = (state.add_field + field_count - 1) % field_count;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Char('b') if ctrl => {
+                        let start = if !state.source_path.trim().is_empty() {
+                            let p = expand_tilde(&state.source_path);
+                            if p.is_dir() {
+                                p
+                            } else {
+                                p.parent()
+                                    .filter(|pp| pp.is_dir())
+                                    .map(|pp| pp.to_path_buf())
+                                    .unwrap_or_else(|| {
+                                        dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                                    })
+                            }
+                        } else {
+                            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+                        };
+                        state.enter_browser(start, BrowsePurpose::AddOrImportSource);
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        match state.add_field {
+                            1 => state.source_path.clear(),
+                            2 => state.display_name.clear(),
+                            _ => {}
+                        }
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Left => {
+                        if state.add_field == 0 {
+                            state.import_into_orbit = !state.import_into_orbit;
+                            state.feedback = None;
+                        } else if state.add_field == 3 {
+                            state.keep_obsidian_meta = !state.keep_obsidian_meta;
+                        }
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Right => {
+                        if state.add_field == 0 {
+                            state.import_into_orbit = !state.import_into_orbit;
+                            state.feedback = None;
+                        } else if state.add_field == 1 {
+                            if let Some(done) = complete_directory_path(&state.source_path) {
+                                state.source_path = done;
+                            }
+                        } else if state.add_field == 3 {
+                            state.keep_obsidian_meta = !state.keep_obsidian_meta;
+                        }
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Char(' ') if state.add_field == 0 || state.add_field == 3 => {
+                        if state.add_field == 0 {
+                            state.import_into_orbit = !state.import_into_orbit;
+                            state.feedback = None;
+                        } else {
+                            state.keep_obsidian_meta = !state.keep_obsidian_meta;
+                        }
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Backspace => {
+                        match state.add_field {
+                            1 => {
+                                state.source_path.pop();
+                            }
+                            2 => {
+                                state.display_name.pop();
+                            }
+                            _ => {}
+                        }
+                        state.feedback = None;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    KeyCode::Enter => {
+                        let raw = state.source_path.trim();
+                        if raw.is_empty() {
+                            state.feedback = Some((
+                                "Enter a folder path or press Ctrl+B to browse folders".to_string(),
+                                true,
+                            ));
+                            state.add_field = 1;
+                            self.modal = ModalOverlay::VaultPicker(state);
+                            return;
+                        }
+                        let src = expand_tilde(raw);
+                        if !src.is_dir() {
+                            state.feedback = Some((
+                                format!("Folder not found: {}", src.display()),
+                                true,
+                            ));
+                            state.add_field = 1;
+                            self.modal = ModalOverlay::VaultPicker(state);
+                            return;
+                        }
+                        let name = if state.display_name.trim().is_empty() {
+                            src.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("Orbit Vault")
+                                .to_string()
+                        } else {
+                            state.display_name.trim().to_string()
+                        };
+
+                        if state.import_into_orbit {
+                            let home = self.config.effective_vaults_home();
+                            let dest = home.join(sanitize_vault_folder_name(&name));
+                            match import_vault_into_orbit(&src, &dest, state.keep_obsidian_meta) {
+                                Ok(stats) => {
+                                    self.switch_vault_with_meta(
+                                        dest.clone(),
+                                        Some(&name),
+                                        "imported",
+                                        true,
+                                    );
+                                    self.status_msg = format!(
+                                        "Brought '{}' into Orbit ({} notes, {} files → {})",
+                                        name,
+                                        stats.notes_copied,
+                                        stats.files_copied,
+                                        dest.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    state.feedback = Some((format!("{}", e), true));
+                                    state.add_field = 2;
+                                    self.modal = ModalOverlay::VaultPicker(state);
+                                }
+                            }
+                        } else {
+                            let kind = if src.join(".obsidian").is_dir() {
+                                "obsidian"
+                            } else {
+                                "linked"
+                            };
+                            self.switch_vault_with_meta(src.clone(), Some(&name), kind, true);
+                            self.status_msg = format!(
+                                "Added vault '{}' (linked in-place: {})",
+                                name,
+                                src.display()
+                            );
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        match state.add_field {
+                            1 => state.source_path.push(c),
+                            2 => state.display_name.push(c),
+                            _ => {}
+                        }
+                        state.feedback = None;
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                    _ => {
+                        self.modal = ModalOverlay::VaultPicker(state);
+                    }
+                }
+            }
+            VaultHubMode::BrowseDir => match key.code {
+                KeyCode::Esc => {
+                    state.mode = match state.browse_purpose {
+                        BrowsePurpose::AddOrImportSource => VaultHubMode::AddOrImport,
+                        BrowsePurpose::CreateNewParent => VaultHubMode::CreateNew,
+                    };
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !state.browse_entries.is_empty() {
+                        state.browse_selected =
+                            (state.browse_selected + 1) % state.browse_entries.len();
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if !state.browse_entries.is_empty() {
+                        state.browse_selected =
+                            (state.browse_selected + state.browse_entries.len() - 1)
+                                % state.browse_entries.len();
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(ent) = state.browse_entries.get(state.browse_selected).cloned() {
+                        state.navigate_browser(ent.path);
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                    if let Some(parent) = state.browse_dir.parent().map(|p| p.to_path_buf()) {
+                        state.navigate_browser(parent);
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('1') => {
+                    if let Some(home) = dirs::home_dir() {
+                        state.navigate_browser(home);
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('2') => {
+                    if let Some(docs) = dirs::document_dir()
+                        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+                    {
+                        state.navigate_browser(docs);
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('3') => {
+                    if let Some(desk) = dirs::desktop_dir()
+                        .or_else(|| dirs::home_dir().map(|h| h.join("Desktop")))
+                    {
+                        state.navigate_browser(desk);
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('4') => {
+                    let home = self.config.effective_vaults_home();
+                    let _ = std::fs::create_dir_all(&home);
+                    state.navigate_browser(home);
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char('5') => {
+                    if let Some(home) = dirs::home_dir() {
+                        let icloud = home
+                            .join("Library")
+                            .join("Mobile Documents")
+                            .join("iCloud~md~obsidian")
+                            .join("Documents");
+                        if icloud.is_dir() {
+                            state.navigate_browser(icloud);
+                        } else if let Some(dl) = dirs::download_dir() {
+                            state.navigate_browser(dl);
+                        }
+                    }
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                KeyCode::Char(' ') | KeyCode::Char('s') | KeyCode::Char('S') => {
+                    let chosen = if matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+                        state
+                            .browse_entries
+                            .get(state.browse_selected)
+                            .map(|e| e.path.clone())
+                            .unwrap_or_else(|| state.browse_dir.clone())
+                    } else {
+                        state.browse_dir.clone()
+                    };
+                    let formatted = format_path_with_tilde(&chosen);
+                    match state.browse_purpose {
+                        BrowsePurpose::AddOrImportSource => {
+                            state.source_path = formatted;
+                            if state.display_name.trim().is_empty() {
+                                if let Some(name) = chosen.file_name().and_then(|n| n.to_str()) {
+                                    state.display_name = name.to_string();
+                                }
+                            }
+                            state.mode = VaultHubMode::AddOrImport;
+                            state.add_field = 2;
+                        }
+                        BrowsePurpose::CreateNewParent => {
+                            state.new_parent = formatted;
+                            state.mode = VaultHubMode::CreateNew;
+                            state.new_field = 0;
+                        }
+                    }
+                    state.feedback = None;
+                    self.modal = ModalOverlay::VaultPicker(state);
+                }
+                _ => {
+                    self.modal = ModalOverlay::VaultPicker(state);
                 }
             },
         }
@@ -4076,12 +4644,68 @@ views:
             "zip" | "export-zip" => {
                 self.share_file_or_dir(".", true);
             }
-            "vault" | "open-vault" => {
+            "vault" | "vaults" | "open-vault" | "onboarding" => {
                 if arg.is_empty() {
-                    self.open_vault_picker(false);
+                    self.open_vault_picker(cmd == "onboarding");
                 } else {
                     let p = expand_tilde(arg);
                     self.switch_vault(p, true);
+                }
+            }
+            "new-vault" | "create-vault" => {
+                if arg.is_empty() {
+                    self.open_create_vault_modal();
+                } else {
+                    let home = self.config.effective_vaults_home();
+                    let folder = sanitize_vault_folder_name(arg);
+                    let dest = home.join(&folder);
+                    match create_orbit_vault(&dest, arg, VaultTemplate::Clean) {
+                        Ok(()) => {
+                            self.switch_vault_with_meta(dest, Some(arg), "orbit", true);
+                            self.status_msg = format!("Created standalone Orbit vault '{}'", arg);
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Failed to create vault: {}", e);
+                        }
+                    }
+                }
+            }
+            "add-vault" | "link-vault" => {
+                if arg.is_empty() {
+                    self.open_add_vault_modal(false);
+                } else {
+                    let p = expand_tilde(arg);
+                    if p.is_dir() {
+                        self.switch_vault(p, true);
+                    } else {
+                        self.status_msg = format!("Folder not found: {}", p.display());
+                    }
+                }
+            }
+            "import-vault" => {
+                if arg.is_empty() {
+                    self.open_add_vault_modal(true);
+                } else {
+                    let src = expand_tilde(arg);
+                    let home = self.config.effective_vaults_home();
+                    let name = src
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Imported Vault")
+                        .to_string();
+                    let dest = home.join(sanitize_vault_folder_name(&name));
+                    match import_vault_into_orbit(&src, &dest, false) {
+                        Ok(stats) => {
+                            self.switch_vault_with_meta(dest, Some(&name), "imported", true);
+                            self.status_msg = format!(
+                                "Brought '{}' into Orbit ({} notes, {} files copied)",
+                                name, stats.notes_copied, stats.files_copied
+                            );
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Import failed: {}", e);
+                        }
+                    }
                 }
             }
             "remote" | "ssh" => {

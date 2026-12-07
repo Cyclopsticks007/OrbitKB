@@ -11,8 +11,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{ActiveTab, App, ClickTarget, ModalOverlay};
+use crate::app::{
+    ActiveTab, App, BrowsePurpose, ClickTarget, ModalOverlay, VaultHubMode, VaultHubState,
+    format_path_with_tilde,
+};
 use crate::markdown::parse_markdown_document;
+use crate::seed::VaultTemplate;
 use note_view::render_parsed_document;
 use unicode_width::UnicodeWidthStr;
 
@@ -633,159 +637,8 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 );
             f.render_widget(p, rect);
         }
-        ModalOverlay::VaultPicker {
-            detected,
-            selected,
-            custom_path,
-            typing_path,
-            is_first_run,
-        } => {
-            let rect = centered_rect(76, 68, area);
-            f.render_widget(Clear, rect);
-            let title = if *is_first_run {
-                " ◎ Welcome to Orbit KB — Point to Your Obsidian Vault "
-            } else {
-                " ◎ Switch / Point to Vault "
-            };
-            let outer = Block::default()
-                .borders(Borders::ALL)
-                .border_type(border_type)
-                .border_style(Style::default().fg(app.theme.accent))
-                .style(Style::default().bg(app.theme.bg_panel))
-                .title(Span::styled(title, app.theme.title_style(true)));
-            let inner = outer.inner(rect);
-            f.render_widget(outer, rect);
-
-            let v_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(3),
-                    Constraint::Min(6),
-                    Constraint::Length(4),
-                    Constraint::Length(3),
-                ])
-                .split(inner);
-
-            let intro = Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "  Point Orbit KB at any existing Obsidian vault or folder of Markdown notes (zero lock-in).",
-                    Style::default().fg(app.theme.fg),
-                )),
-                Line::from(Span::styled(
-                    "  SSH & remote file transfers are optional and OFF by default (press 6 anytime to configure).",
-                    Style::default().fg(app.theme.fg_muted),
-                )),
-            ]);
-            f.render_widget(intro, v_chunks[0]);
-
-            // Detected / recent vaults list
-            if detected.is_empty() {
-                let none = Paragraph::new(vec![
-                    Line::from(""),
-                    Line::from(Span::styled(
-                        "  No existing Obsidian vaults auto-detected yet.",
-                        Style::default().fg(app.theme.fg_dim),
-                    )),
-                    Line::from(Span::styled(
-                        "  Enter a vault folder path below (e.g. ~/Documents/MyVault), or press [s] for a starter vault.",
-                        Style::default().fg(app.theme.accent),
-                    )),
-                ])
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_type(border_type)
-                        .border_style(app.theme.border_style(!*typing_path))
-                        .title(" Detected Obsidian & Recent Vaults "),
-                );
-                f.render_widget(none, v_chunks[1]);
-            } else {
-                let items: Vec<ListItem> = detected
-                    .iter()
-                    .map(|v| {
-                        ListItem::new(vec![
-                            Line::from(vec![
-                                Span::styled(
-                                    format!("  ◈ {} ", v.name),
-                                    Style::default()
-                                        .fg(app.theme.wikilink)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::styled(
-                                    format!("[{}]", v.source),
-                                    Style::default().fg(app.theme.accent_secondary),
-                                ),
-                            ]),
-                            Line::from(Span::styled(
-                                format!("     {}", v.path.display()),
-                                Style::default().fg(app.theme.fg_muted),
-                            )),
-                        ])
-                    })
-                    .collect();
-                let mut lstate = ListState::default();
-                if !*typing_path {
-                    lstate.select(Some((*selected).min(detected.len().saturating_sub(1))));
-                }
-                let list = List::new(items)
-                    .highlight_style(
-                        Style::default()
-                            .bg(app.theme.bg_selection)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_type(border_type)
-                            .border_style(app.theme.border_style(!*typing_path))
-                            .title(" Detected Obsidian & Recent Vaults (j/k + Enter) "),
-                    );
-                f.render_stateful_widget(list, v_chunks[1], &mut lstate);
-            }
-
-            // Custom path input box
-            let path_cursor = if *typing_path { "▌" } else { "" };
-            let path_widget = Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        "  Path: ",
-                        Style::default()
-                            .fg(app.theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if custom_path.is_empty() && !*typing_path {
-                            "Press [Tab] or [p] to type any folder path (e.g. ~/Documents/ObsidianVault)".to_string()
-                        } else {
-                            format!("{}{}", custom_path, path_cursor)
-                        },
-                        Style::default().fg(if custom_path.is_empty() && !*typing_path {
-                            app.theme.fg_muted
-                        } else {
-                            app.theme.fg
-                        }),
-                    ),
-                ]),
-            ])
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(border_type)
-                    .border_style(app.theme.border_style(*typing_path))
-                    .title(" Custom Vault Folder Path (supports ~) "),
-            );
-            f.render_widget(path_widget, v_chunks[2]);
-
-            let footer_hint = if *typing_path {
-                "  Enter: Open / Create Vault  ·  Tab: Detected List  ·  Esc: Cancel"
-            } else {
-                "  Enter: Open Vault  ·  [p]/Tab: Custom Path  ·  [s]: Starter Vault  ·  Esc: Close"
-            };
-            let footer = Paragraph::new(Line::from(Span::styled(
-                footer_hint,
-                Style::default().fg(app.theme.success),
-            )));
-            f.render_widget(footer, v_chunks[3]);
+        ModalOverlay::VaultPicker(state) => {
+            draw_vault_hub_modal(f, app, area, state, border_type);
         }
         ModalOverlay::UpdateDialog {
             current,
@@ -945,4 +798,792 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(v[1])[1]
+}
+
+fn draw_vault_hub_modal(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    state: &VaultHubState,
+    border_type: ratatui::widgets::BorderType,
+) {
+    let rect = centered_rect(82, 78, area);
+    f.render_widget(Clear, rect);
+
+    let title = match state.mode {
+        VaultHubMode::Library if state.is_first_run => {
+            " ◎ Welcome to Orbit KB — Set Up Your Knowledge Base "
+        }
+        VaultHubMode::Library => " ◎ Orbit Vault Hub — Switch, Add, Import & Create Vaults ",
+        VaultHubMode::CreateNew => " ✦ Create New Standalone Orbit Vault ",
+        VaultHubMode::AddOrImport => {
+            if state.import_into_orbit {
+                " ⇩ Bring Existing Vault Into Orbit (Copy) "
+            } else {
+                " ⊕ Add Existing Folder / Vault (Link In-Place) "
+            }
+        }
+        VaultHubMode::BrowseDir => match state.browse_purpose {
+            BrowsePurpose::AddOrImportSource => " ▸ Browse Folders — Choose Vault Location ",
+            BrowsePurpose::CreateNewParent => " ▸ Browse Folders — Choose Parent Directory ",
+        },
+    };
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(title, app.theme.title_style(true)));
+    let inner = outer.inner(rect);
+    f.render_widget(outer, rect);
+
+    match state.mode {
+        VaultHubMode::Library => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Min(6),
+                    Constraint::Length(2),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            // Top onboarding header & action cards
+            let intro_line = if state.is_first_run {
+                "  Create a standalone Orbit vault, link any folder in-place, or bring a vault into Orbit."
+            } else {
+                "  Manage multiple vaults: standalone Orbit vaults, linked folders, or Obsidian vaults."
+            };
+            let action_bar = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    " [n] New Orbit Vault ",
+                    Style::default()
+                        .bg(app.theme.accent)
+                        .fg(app.theme.bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    " [a] Add Folder (Link) ",
+                    Style::default()
+                        .bg(app.theme.bg_elevated)
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    " [i] Bring Into Orbit ",
+                    Style::default()
+                        .bg(app.theme.bg_elevated)
+                        .fg(app.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    " [b] Browse ",
+                    Style::default()
+                        .bg(app.theme.bg_elevated)
+                        .fg(app.theme.accent_secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]);
+            let header = Paragraph::new(vec![
+                Line::from(Span::styled(intro_line, Style::default().fg(app.theme.fg))),
+                Line::from(""),
+                action_bar,
+            ]);
+            f.render_widget(header, chunks[0]);
+
+            // Vault Library + Detected Vaults list
+            let active_canon = app
+                .vault
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| app.vault.root.clone());
+
+            if state.detected.is_empty() {
+                let empty = Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  No vaults in your Orbit Library or auto-detected yet.",
+                        Style::default().fg(app.theme.fg_dim),
+                    )),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::styled(
+                            "  • Press [n] ",
+                            Style::default()
+                                .fg(app.theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "to create a brand-new standalone Orbit vault (no Obsidian required)",
+                            Style::default().fg(app.theme.fg),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            "  • Press [a] or [b] ",
+                            Style::default()
+                                .fg(app.theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "to browse and add an existing folder from any location",
+                            Style::default().fg(app.theme.fg),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            "  • Press [i] ",
+                            Style::default()
+                                .fg(app.theme.success)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            "to copy an existing Obsidian vault or folder into ~/Orbit Vaults",
+                            Style::default().fg(app.theme.fg),
+                        ),
+                    ]),
+                ])
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(app.theme.border_style(true))
+                        .title(" Your Vault Library & Auto-Detected Vaults "),
+                );
+                f.render_widget(empty, chunks[1]);
+            } else {
+                let items: Vec<ListItem> = state
+                    .detected
+                    .iter()
+                    .map(|v| {
+                        let is_active = !state.is_first_run && v.path == active_canon;
+                        let count_str = match v.note_count {
+                            Some(n) if n >= 500 => " (500+ notes)".to_string(),
+                            Some(1) => " (1 note)".to_string(),
+                            Some(n) => format!(" ({} notes)", n),
+                            None => String::new(),
+                        };
+                        let badge_color = if v.source.contains("Orbit") || v.source.contains("Import")
+                        {
+                            app.theme.success
+                        } else if v.source.contains("Obsidian") {
+                            app.theme.accent_secondary
+                        } else {
+                            app.theme.accent
+                        };
+                        let mut first_spans = vec![
+                            Span::styled(
+                                if is_active { "  ● " } else { "  ◈ " },
+                                Style::default().fg(if is_active {
+                                    app.theme.success
+                                } else {
+                                    app.theme.wikilink
+                                }),
+                            ),
+                            Span::styled(
+                                format!("{} ", v.name),
+                                Style::default()
+                                    .fg(app.theme.wikilink)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("[{}]", v.source),
+                                Style::default().fg(badge_color),
+                            ),
+                            Span::styled(count_str, Style::default().fg(app.theme.fg_muted)),
+                        ];
+                        if is_active {
+                            first_spans.push(Span::styled(
+                                "  ACTIVE",
+                                Style::default()
+                                    .fg(app.theme.success)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        ListItem::new(vec![
+                            Line::from(first_spans),
+                            Line::from(Span::styled(
+                                format!("     {}", format_path_with_tilde(&v.path)),
+                                Style::default().fg(app.theme.fg_muted),
+                            )),
+                        ])
+                    })
+                    .collect();
+
+                let mut lstate = ListState::default();
+                lstate.select(Some(
+                    state.selected.min(state.detected.len().saturating_sub(1)),
+                ));
+                let list = List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(app.theme.bg_selection)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(border_type)
+                            .border_style(app.theme.border_style(true))
+                            .title(format!(
+                                " Your Orbit Library & Detected Vaults ({}) — j/k + Enter ",
+                                state.detected.len()
+                            )),
+                    );
+                f.render_stateful_widget(list, chunks[1], &mut lstate);
+            }
+
+            // Inline feedback / managed vaults location
+            let info_line = if let Some((msg, is_err)) = &state.feedback {
+                Line::from(Span::styled(
+                    format!("  {}", msg),
+                    Style::default()
+                        .fg(if *is_err {
+                            app.theme.error
+                        } else {
+                            app.theme.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    format!(
+                        "  Orbit folder: {}  ·  Tip: highlight any vault + [i] to copy into Orbit",
+                        format_path_with_tilde(&app.config.effective_vaults_home())
+                    ),
+                    Style::default().fg(app.theme.fg_muted),
+                ))
+            };
+            f.render_widget(Paragraph::new(info_line).wrap(Wrap { trim: false }), chunks[2]);
+
+            let footer = Paragraph::new(Line::from(Span::styled(
+                "  Enter: Open · [n] New · [a] Link · [i] Import · [b] Browse · [x] Remove · [r] Refresh · Esc",
+                Style::default().fg(app.theme.success),
+            )))
+            .wrap(Wrap { trim: false });
+            f.render_widget(footer, chunks[3]);
+        }
+
+        VaultHubMode::CreateNew => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Length(5),
+                    Constraint::Min(3),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            let intro = Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "  Create a standalone Orbit KB vault — 100% independent of Obsidian (plain local Markdown).",
+                    Style::default().fg(app.theme.fg),
+                )),
+                Line::from(Span::styled(
+                    "  Create as many vaults as you like (Work, Personal, Research, Engineering...).",
+                    Style::default().fg(app.theme.fg_muted),
+                )),
+            ])
+            .wrap(Wrap { trim: false });
+            f.render_widget(intro, chunks[0]);
+
+            // Field 0: Vault Name
+            let name_active = state.new_field == 0;
+            let name_display = if state.new_name.is_empty() && !name_active {
+                "My Orbit Vault (default)".to_string()
+            } else if name_active {
+                format!("{}▌", state.new_name)
+            } else {
+                state.new_name.clone()
+            };
+            let name_box = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "  Name: ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    name_display,
+                    Style::default().fg(if state.new_name.is_empty() && !name_active {
+                        app.theme.fg_muted
+                    } else {
+                        app.theme.fg
+                    }),
+                ),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(name_active))
+                    .title(" 1. Vault Name "),
+            );
+            f.render_widget(name_box, chunks[1]);
+
+            // Field 1: Parent Folder
+            let loc_active = state.new_field == 1;
+            let loc_display = if loc_active {
+                format!("{}▌", state.new_parent)
+            } else {
+                state.new_parent.clone()
+            };
+            let loc_box = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "  Folder: ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(loc_display, Style::default().fg(app.theme.fg)),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(loc_active))
+                    .title(" 2. Parent Location (Ctrl+B: Browse Folders · →: Autocomplete) "),
+            );
+            f.render_widget(loc_box, chunks[2]);
+
+            // Field 2: Starter Template
+            let tpl_active = state.new_field == 2;
+            let tpl_pill = |t: VaultTemplate| -> Span<'static> {
+                let selected = state.new_template == t;
+                if selected {
+                    Span::styled(
+                        format!(" ● {} ", t.label()),
+                        Style::default()
+                            .bg(app.theme.accent)
+                            .fg(app.theme.bg)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(
+                        format!(" ○ {} ", t.label()),
+                        Style::default().fg(app.theme.fg_muted),
+                    )
+                }
+            };
+            let tpl_box = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::raw("  "),
+                    tpl_pill(VaultTemplate::Clean),
+                    Span::raw("   "),
+                    tpl_pill(VaultTemplate::Blank),
+                    Span::raw("   "),
+                    tpl_pill(VaultTemplate::Demo),
+                ]),
+                Line::from(Span::styled(
+                    format!("  {}", state.new_template.description()),
+                    Style::default().fg(app.theme.fg_muted),
+                )),
+            ])
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(tpl_active))
+                    .title(" 3. Starter Template (←/→ or Space to switch) "),
+            );
+            f.render_widget(tpl_box, chunks[3]);
+
+            // Preview + feedback
+            let preview_path = state.resolved_new_vault_path();
+            let mut preview_lines = vec![Line::from(vec![
+                Span::styled(
+                    "  Will create: ",
+                    Style::default()
+                        .fg(app.theme.success)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format_path_with_tilde(&preview_path),
+                    Style::default().fg(app.theme.fg),
+                ),
+            ])];
+            if let Some((msg, is_err)) = &state.feedback {
+                preview_lines.push(Line::from(Span::styled(
+                    format!("  {}", msg),
+                    Style::default()
+                        .fg(if *is_err {
+                            app.theme.error
+                        } else {
+                            app.theme.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            f.render_widget(Paragraph::new(preview_lines), chunks[4]);
+
+            let footer = Paragraph::new(Line::from(Span::styled(
+                "  Enter: Create & Open · Tab/↑↓: Field · ←/→/Space: Template · Ctrl+B: Browse · Esc: Back",
+                Style::default().fg(app.theme.success),
+            )))
+            .wrap(Wrap { trim: false });
+            f.render_widget(footer, chunks[5]);
+        }
+
+        VaultHubMode::AddOrImport => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(4),
+                    Constraint::Length(3),
+                    Constraint::Length(3),
+                    Constraint::Length(if state.import_into_orbit { 3 } else { 0 }),
+                    Constraint::Min(3),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            // Field 0: Link In-Place vs Bring Into Orbit (Copy)
+            let mode_active = state.add_field == 0;
+            let link_span = if !state.import_into_orbit {
+                Span::styled(
+                    " ● Link In-Place (Stay in Original Folder) ",
+                    Style::default()
+                        .bg(app.theme.accent)
+                        .fg(app.theme.bg)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    " ○ Link In-Place ",
+                    Style::default().fg(app.theme.fg_muted),
+                )
+            };
+            let import_span = if state.import_into_orbit {
+                Span::styled(
+                    " ● Bring Into Orbit (Copy to ~/Orbit Vaults) ",
+                    Style::default()
+                        .bg(app.theme.success)
+                        .fg(app.theme.bg)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    " ○ Bring Into Orbit (Copy) ",
+                    Style::default().fg(app.theme.fg_muted),
+                )
+            };
+            let mode_desc = if state.import_into_orbit {
+                "  Copies notes & attachments into ~/Orbit Vaults so the vault lives natively inside Orbit."
+            } else {
+                "  Opens the folder directly in place (zero duplication — great for iCloud, Git, or Obsidian)."
+            };
+            let mode_box = Paragraph::new(vec![
+                Line::from(vec![Span::raw("  "), link_span, Span::raw("   "), import_span]),
+                Line::from(Span::styled(mode_desc, Style::default().fg(app.theme.fg_muted))),
+            ])
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(mode_active))
+                    .title(" 1. How to Add This Vault (←/→ or Space to toggle) "),
+            );
+            f.render_widget(mode_box, chunks[0]);
+
+            // Field 1: Source Folder Path
+            let src_active = state.add_field == 1;
+            let src_display = if state.source_path.is_empty() && !src_active {
+                "e.g. ~/Documents/WorkNotes  (or press Ctrl+B to browse folders)".to_string()
+            } else if src_active {
+                format!("{}▌", state.source_path)
+            } else {
+                state.source_path.clone()
+            };
+            let src_box = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "  Path: ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    src_display,
+                    Style::default().fg(if state.source_path.is_empty() && !src_active {
+                        app.theme.fg_muted
+                    } else {
+                        app.theme.fg
+                    }),
+                ),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(src_active))
+                    .title(" 2. Existing Folder Path (supports ~ · drag-and-drop · Ctrl+B: Browse · →: Autocomplete) "),
+            );
+            f.render_widget(src_box, chunks[1]);
+
+            // Field 2: Display Name
+            let name_active = state.add_field == 2;
+            let name_display = if state.display_name.is_empty() && !name_active {
+                "(auto-filled from folder name)".to_string()
+            } else if name_active {
+                format!("{}▌", state.display_name)
+            } else {
+                state.display_name.clone()
+            };
+            let name_box = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "  Name: ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    name_display,
+                    Style::default().fg(if state.display_name.is_empty() && !name_active {
+                        app.theme.fg_muted
+                    } else {
+                        app.theme.fg
+                    }),
+                ),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(border_type)
+                    .border_style(app.theme.border_style(name_active))
+                    .title(" 3. Display Name in Orbit Library (optional) "),
+            );
+            f.render_widget(name_box, chunks[2]);
+
+            // Field 3 (Import only): Keep .obsidian settings?
+            if state.import_into_orbit {
+                let obs_active = state.add_field == 3;
+                let obs_box = Paragraph::new(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        if !state.keep_obsidian_meta {
+                            " ● Clean Standalone Orbit (skip .obsidian/) "
+                        } else {
+                            " ○ Clean Standalone Orbit "
+                        },
+                        if !state.keep_obsidian_meta {
+                            Style::default()
+                                .bg(app.theme.accent)
+                                .fg(app.theme.bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.theme.fg_muted)
+                        },
+                    ),
+                    Span::raw("   "),
+                    Span::styled(
+                        if state.keep_obsidian_meta {
+                            " ● Keep .obsidian/ Metadata "
+                        } else {
+                            " ○ Keep .obsidian/ Metadata "
+                        },
+                        if state.keep_obsidian_meta {
+                            Style::default()
+                                .bg(app.theme.accent_secondary)
+                                .fg(app.theme.bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.theme.fg_muted)
+                        },
+                    ),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(app.theme.border_style(obs_active))
+                        .title(" 4. Obsidian Metadata (←/→ or Space) "),
+                );
+                f.render_widget(obs_box, chunks[3]);
+            }
+
+            // Destination preview + inline validation feedback
+            let mut info_lines = Vec::new();
+            if state.import_into_orbit && !state.source_path.trim().is_empty() {
+                let dest = state.resolved_import_dest_path(&app.config.effective_vaults_home());
+                info_lines.push(Line::from(vec![
+                    Span::styled(
+                        "  Import destination: ",
+                        Style::default()
+                            .fg(app.theme.success)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format_path_with_tilde(&dest),
+                        Style::default().fg(app.theme.fg),
+                    ),
+                ]));
+            }
+            if let Some((msg, is_err)) = &state.feedback {
+                info_lines.push(Line::from(Span::styled(
+                    format!("  {}", msg),
+                    Style::default()
+                        .fg(if *is_err {
+                            app.theme.error
+                        } else {
+                            app.theme.success
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
+            f.render_widget(Paragraph::new(info_lines), chunks[4]);
+
+            let enter_label = if state.import_into_orbit {
+                "Enter: Import & Open"
+            } else {
+                "Enter: Add & Open"
+            };
+            let footer = Paragraph::new(Line::from(Span::styled(
+                format!(
+                    "  {} · Tab/↑↓: Field · Ctrl+B: Browse · →: Autocomplete · Esc: Back",
+                    enter_label
+                ),
+                Style::default().fg(app.theme.success),
+            )))
+            .wrap(Wrap { trim: false });
+            f.render_widget(footer, chunks[5]);
+        }
+
+        VaultHubMode::BrowseDir => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(6),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            let has_icloud = dirs::home_dir()
+                .map(|h| {
+                    h.join("Library")
+                        .join("Mobile Documents")
+                        .join("iCloud~md~obsidian")
+                        .join("Documents")
+                        .is_dir()
+                })
+                .unwrap_or(false);
+            let jump_5 = if has_icloud {
+                "[5] iCloud Obsidian"
+            } else {
+                "[5] Downloads"
+            };
+
+            let top = Paragraph::new(vec![
+                Line::from(vec![
+                    Span::styled(
+                        "  Current: ",
+                        Style::default()
+                            .fg(app.theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format_path_with_tilde(&state.browse_dir),
+                        Style::default().fg(app.theme.fg),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    format!(
+                        "  Quick jump: [1] ~ Home  ·  [2] Documents  ·  [3] Desktop  ·  [4] Orbit Vaults  ·  {}",
+                        jump_5
+                    ),
+                    Style::default().fg(app.theme.fg_muted),
+                )),
+            ]);
+            f.render_widget(top, chunks[0]);
+
+            if state.browse_entries.is_empty() {
+                let empty = Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  (No subfolders here — press [Space] to select this folder, or [Backspace] to go up)",
+                        Style::default().fg(app.theme.fg_dim),
+                    )),
+                ])
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(app.theme.border_style(true))
+                        .title(" Subfolders "),
+                );
+                f.render_widget(empty, chunks[1]);
+            } else {
+                let items: Vec<ListItem> = state
+                    .browse_entries
+                    .iter()
+                    .map(|ent| {
+                        let mut spans = vec![
+                            Span::styled("  ▸ ", Style::default().fg(app.theme.accent)),
+                            Span::styled(
+                                format!("{}/", ent.name),
+                                Style::default().fg(app.theme.fg),
+                            ),
+                        ];
+                        if ent.has_orbit {
+                            spans.push(Span::styled(
+                                "  [Orbit Vault]",
+                                Style::default()
+                                    .fg(app.theme.success)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        if ent.has_obsidian {
+                            spans.push(Span::styled(
+                                "  [Obsidian]",
+                                Style::default().fg(app.theme.accent_secondary),
+                            ));
+                        }
+                        if !ent.has_orbit && !ent.has_obsidian && ent.has_markdown {
+                            spans.push(Span::styled(
+                                "  [.md notes]",
+                                Style::default().fg(app.theme.fg_muted),
+                            ));
+                        }
+                        ListItem::new(Line::from(spans))
+                    })
+                    .collect();
+
+                let mut lstate = ListState::default();
+                lstate.select(Some(
+                    state
+                        .browse_selected
+                        .min(state.browse_entries.len().saturating_sub(1)),
+                ));
+                let list = List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(app.theme.bg_selection)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(border_type)
+                            .border_style(app.theme.border_style(true))
+                            .title(format!(" Subfolders ({}) ", state.browse_entries.len())),
+                    );
+                f.render_stateful_widget(list, chunks[1], &mut lstate);
+            }
+
+            let footer = Paragraph::new(Line::from(Span::styled(
+                "  Enter/→: Open · Bksp/←: Up · Space: Select Current · [s]: Select Highlighted · Esc: Back",
+                Style::default().fg(app.theme.success),
+            )))
+            .wrap(Wrap { trim: false });
+            f.render_widget(footer, chunks[2]);
+        }
+    }
 }
