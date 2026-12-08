@@ -22,6 +22,7 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     // 2. Scan vault & verify notes, aliases, backlinks, bases, canvases, CSV, PNG
     let mut vault = VaultIndex::scan(&tmp).expect("scan vault");
     assert_eq!(vault.notes.len(), 6);
+    assert_eq!(vault.todo_files().len(), 1);
     assert_eq!(vault.base_files().len(), 2);
     assert_eq!(vault.canvas_files().len(), 1);
 
@@ -234,6 +235,97 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     assert_eq!(label, "all rendered note content");
     assert!(full_rendered.contains("Welcome to Orbit Knowledge Base"));
     assert!(full_rendered.contains('╭'));
+
+    // 8. Test `.todo` file type: `:todo` creation, adding tasks, clickable checkbox toggle,
+    //    recorded completion timestamps & check/uncheck history persisted on disk, and Vault preview!
+    app.selection = None;
+    app.execute_colon_command(":todo Release Checklist");
+    assert_eq!(app.tab, ActiveTab::Todos);
+    assert_eq!(app.vault.todo_files().len(), 2);
+    assert_eq!(
+        app.active_file.as_deref(),
+        Some("Todos/Release Checklist.todo")
+    );
+
+    // Add a task via the dialog and verify it is saved with a Created event
+    app.open_add_todo_item_dialog();
+    if let orbit_kb::app::ModalOverlay::InputDialog { action, .. } = app.modal.clone() {
+        app.modal = orbit_kb::app::ModalOverlay::None;
+        // Simulate typing and confirming by using key events through handle_key
+        app.modal = orbit_kb::app::ModalOverlay::InputDialog {
+            title: "Add".to_string(),
+            prompt: "Task:".to_string(),
+            value: "Ship .todo feature".to_string(),
+            action,
+        };
+        app.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+    let rows = app.visible_todo_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].item.text, "Ship .todo feature");
+    assert!(!rows[0].item.done);
+
+    // Render Todos tab & click directly on the rendered checkbox region!
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    let cb_rect = app
+        .click_regions
+        .borrow()
+        .iter()
+        .find_map(|r| match &r.target {
+            orbit_kb::app::ClickTarget::ToggleTodoItem { file_rel, item_idx }
+                if file_rel == "Todos/Release Checklist.todo" && *item_idx == 0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("should record click region for .todo checkbox");
+    app.handle_mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: cb_rect.x + 1,
+            row: cb_rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+        128,
+        40,
+    );
+
+    // Verify persisted JSON on disk recorded `done: true`, `completed_at`, and `checked` history!
+    let saved_raw = fs::read_to_string(tmp.join("Todos/Release Checklist.todo")).unwrap();
+    let parsed_todo = orbit_kb::todo::TodoDoc::parse_json(&saved_raw).unwrap();
+    assert!(parsed_todo.items[0].done);
+    assert!(parsed_todo.items[0].completed_at.is_some());
+    assert_eq!(parsed_todo.items[0].history.len(), 2);
+    assert_eq!(
+        parsed_todo.items[0].history[1].action,
+        orbit_kb::todo::TodoAction::Checked
+    );
+
+    // Toggle back via Space key -> unchecked recorded in history!
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char(' '),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let saved_raw2 = fs::read_to_string(tmp.join("Todos/Release Checklist.todo")).unwrap();
+    let parsed_todo2 = orbit_kb::todo::TodoDoc::parse_json(&saved_raw2).unwrap();
+    assert!(!parsed_todo2.items[0].done);
+    assert!(parsed_todo2.items[0].completed_at.is_none());
+    assert_eq!(parsed_todo2.items[0].history.len(), 3);
+    assert_eq!(
+        parsed_todo2.items[0].history[2].action,
+        orbit_kb::todo::TodoAction::Unchecked
+    );
+
+    // Render All Vault Todos view & Vault right-pane `.todo` preview cleanly
+    app.selected_todo_list_idx = 0;
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    app.tab = ActiveTab::Vault;
+    app.load_file("Todos/Release Checklist.todo", false);
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
 
     let _ = fs::remove_dir_all(&tmp);
 }

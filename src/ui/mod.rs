@@ -2,6 +2,7 @@ pub mod base_view;
 pub mod mindmap_view;
 pub mod note_view;
 pub mod settings_view;
+pub mod todo_view;
 pub mod transfer_view;
 pub mod vault_view;
 
@@ -43,6 +44,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     match app.tab {
         ActiveTab::Vault => vault_view::draw_vault_tab(f, root_chunks[1], app),
         ActiveTab::Note => note_view::draw_note_tab(f, root_chunks[1], app),
+        ActiveTab::Todos => todo_view::draw_todos_tab(f, root_chunks[1], app),
         ActiveTab::Bases => base_view::draw_bases_tab(f, root_chunks[1], app),
         ActiveTab::MindMap => mindmap_view::draw_mindmap_tab(f, root_chunks[1], app),
         ActiveTab::Transfers => transfer_view::draw_transfers_tab(f, root_chunks[1], app),
@@ -245,6 +247,9 @@ fn draw_status_deck(f: &mut Frame, area: Rect, app: &App) {
                 note.wikilinks.len(),
                 bl
             )
+        } else if let Some(todo) = app.todo_doc_for(rel) {
+            let (done, total) = todo.counts();
+            format!(" {}  ·  {}/{} done ({}%) ", rel, done, total, todo.completion_pct())
         } else {
             format!(" {} ", rel)
         }
@@ -305,32 +310,32 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 )),
                 Line::from(""),
                 section_header("Global Navigation", &app.theme),
-                key_row("1..6", "Switch tabs: Vault · Note · Bases · Mind Map · Settings · Remote (SSH)", &app.theme),
+                key_row("1..7", "Switch tabs: Vault · Note · Todos · Bases · Mind Map · Settings · Remote", &app.theme),
                 key_row("V / :vault", "Point Orbit KB to any Obsidian vault or create a starter vault", &app.theme),
                 key_row("Drag / y / Y", "Mouse drag-select text · [y] Copy selection/view · [Y] Copy All as displayed", &app.theme),
-                key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, and full text", &app.theme),
-                key_row(":", "Command prompt (:vault, :daily, :update, :install, :fmt, :remote, :q)", &app.theme),
+                key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, .todo tasks, and full text", &app.theme),
+                key_row(":", "Command prompt (:vault, :todo, :daily, :update, :install, :fmt, :remote, :q)", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),
                 key_row("Alt+D", "Open or create today's Daily Note", &app.theme),
                 key_row("Alt+← / Backspace", "Navigate backward in [[Wikilink]] history", &app.theme),
                 Line::from(""),
-                section_header("Vault Explorer & Right-Pane Editor (Tabs 1 & 2)", &app.theme),
-                key_row("n / N", "New Note in selected folder (opens editor in right pane!) / New Folder", &app.theme),
+                section_header("Vault Explorer, Notes & .todo Checklists (Tabs 1, 2 & 3)", &app.theme),
+                key_row("n / O / N", "New Note · New .todo Checklist · New Folder (in 1 Vault)", &app.theme),
                 key_row("e / E", "Edit in right-side pane (Tab 1) or full Note editor (Tab 2) / External $EDITOR", &app.theme),
                 key_row("F / Ctrl+T", "Smart Table Finder & Formatter — aligns jagged Markdown tables!", &app.theme),
-                key_row("p", "Interactive YAML Frontmatter Property Editor", &app.theme),
+                key_row("p / b / [ ]", "YAML Frontmatter Property Editor · Backlinks drawer & cycle", &app.theme),
                 key_row("Tab / Enter", "Select & follow [[Wikilinks]] (auto-creates missing notes!)", &app.theme),
-                key_row("Space", "Toggle task checkboxes (- [ ] <-> - [x]) directly in note", &app.theme),
-                key_row("b / [ / ] / o", "Toggle Backlinks drawer, select incoming backlink, & open source", &app.theme),
+                key_row("Space / a / e / x", "Todos (Tab 3): Check off (logs timestamp) · Add · Edit · Delete task", &app.theme),
+                key_row("J / K / f / h", "Todos (Tab 3): Reorder task · Filter (All/Open/Done) · Toggle Activity Log", &app.theme),
                 Line::from(""),
-                section_header("Obsidian .base & Mind Map / Graph / .canvas (Tabs 3 & 4)", &app.theme),
-                key_row("v / Tab (Tab 3)", "Switch .base layout (Table · Cards · Kanban · List) & views", &app.theme),
-                key_row("m (Tab 4)", "Cycle Heading Mind Map · [[Wikilink]] Graph · Obsidian .canvas", &app.theme),
+                section_header("Obsidian .base & Mind Map / Graph / .canvas (Tabs 4 & 5)", &app.theme),
+                key_row("v / Tab (Tab 4)", "Switch .base layout (Table · Cards · Kanban · List) & views", &app.theme),
+                key_row("m (Tab 5)", "Cycle Heading Mind Map · [[Wikilink]] Graph · Obsidian .canvas", &app.theme),
                 key_row("L / c / Space / e", "Mind Map: Radial/Tree · Compact · Fold branch · Fold/Expand all", &app.theme),
                 key_row("g / L / # / O / f", "Graph: Local/Global · Force/Radial · Tag nodes · Orphans · Live filter", &app.theme),
                 key_row("a / A / e / c / x", "Canvas: Add card · Add file · Edit · Connect edge · Delete · HJKL move", &app.theme),
                 Line::from(""),
-                section_header("Optional: SSH & Remote Access (Tab 6)", &app.theme),
+                section_header("Optional: SSH & Remote Access (Tab 7)", &app.theme),
                 key_row("E", "Enable or disable the optional SSH / HTTP File Transfer Server", &app.theme),
                 key_row("d / Z / P", "Share expiring download link · Vault .zip · Web Upload/Download Portal", &app.theme),
                 key_row("U / O / B / u", "Cloudflare Tunnel URL · OSC 52 SSH Clipboard · Bind Addr · Fetch URL", &app.theme),

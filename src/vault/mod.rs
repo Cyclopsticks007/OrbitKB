@@ -18,6 +18,7 @@ use crate::yaml::{YamlValue, extract_frontmatter};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FileKind {
     Markdown,
+    Todo,
     Base,
     Canvas,
     Yaml,
@@ -38,6 +39,7 @@ impl FileKind {
             .to_ascii_lowercase();
         match ext.as_str() {
             "md" | "markdown" => FileKind::Markdown,
+            "todo" => FileKind::Todo,
             "base" => FileKind::Base,
             "canvas" => FileKind::Canvas,
             "yaml" | "yml" => FileKind::Yaml,
@@ -54,6 +56,7 @@ impl FileKind {
     pub fn icon(self, icons: &IconSet) -> &'static str {
         match self {
             FileKind::Markdown => icons.note_md,
+            FileKind::Todo => icons.todo_file,
             FileKind::Base => icons.base_db,
             FileKind::Canvas => icons.canvas_file,
             FileKind::Yaml | FileKind::Delimited => icons.data_file,
@@ -68,6 +71,7 @@ impl FileKind {
         matches!(
             self,
             FileKind::Markdown
+                | FileKind::Todo
                 | FileKind::Base
                 | FileKind::Canvas
                 | FileKind::Yaml
@@ -565,6 +569,13 @@ impl VaultIndex {
         if !self.expanded_dirs.remove(dir_rel) {
             self.expanded_dirs.insert(dir_rel.to_string());
         }
+    }
+
+    pub fn todo_files(&self) -> Vec<&VaultFile> {
+        self.files
+            .iter()
+            .filter(|f| f.kind == FileKind::Todo)
+            .collect()
     }
 
     pub fn base_files(&self) -> Vec<&VaultFile> {

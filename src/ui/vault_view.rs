@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::{App, ClickTarget};
 use crate::ui::note_view::{draw_editor_mode, render_box_table, render_clickable_document};
+use crate::ui::todo_view::render_todo_preview;
 use crate::vault::FileKind;
 use crate::vault::preview::{
     FilePreview, format_human_size, load_non_md_preview, render_binary_inspector_lines,
@@ -58,6 +59,7 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
                 let kind = row.kind.unwrap_or(FileKind::Binary);
                 let icon_color = match kind {
                     FileKind::Markdown => app.theme.wikilink,
+                    FileKind::Todo => app.theme.success,
                     FileKind::Base => app.theme.accent_secondary,
                     FileKind::Canvas => app.theme.h3,
                     FileKind::Image => app.theme.h4,
@@ -131,15 +133,20 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
                 format!("{}", app.vault.notes.len()),
                 Style::default().fg(app.theme.accent),
             ),
+            Span::styled("  Todos: ", Style::default().fg(app.theme.fg_muted)),
+            Span::styled(
+                format!("{}", app.vault.todo_files().len()),
+                Style::default().fg(app.theme.success),
+            ),
             Span::styled("  Bases: ", Style::default().fg(app.theme.fg_muted)),
             Span::styled(
                 format!("{}", app.vault.base_files().len()),
                 Style::default().fg(app.theme.accent_secondary),
             ),
-            Span::styled("  Size: ", Style::default().fg(app.theme.fg_muted)),
+            Span::styled("  ", Style::default().fg(app.theme.fg_muted)),
             Span::styled(
                 format_human_size(total_bytes),
-                Style::default().fg(app.theme.success),
+                Style::default().fg(app.theme.fg_dim),
             ),
         ]),
         Line::from(vec![
@@ -154,7 +161,7 @@ pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
             ),
         ]),
         Line::from(Span::styled(
-            " [n]Note [N]Folder [e]Edit [r]Ren [x]Trash",
+            " [n]Note [O]Todo [N]Dir [e]Edit [r]Ren [x]Trash",
             Style::default().fg(app.theme.fg_muted),
         )),
     ];
@@ -215,6 +222,15 @@ fn draw_vault_right_preview(f: &mut Frame, area: Rect, app: &App) {
         FileKind::Markdown => {
             if let Some(doc) = &app.parsed_note {
                 render_clickable_document(f, inner, app.preview_scroll, doc, app, None);
+            }
+        }
+        FileKind::Todo => {
+            if let Some(doc) = app.todo_doc_for(rel) {
+                render_todo_preview(f, inner, rel, doc, app);
+            } else if let Ok(raw) = std::fs::read_to_string(app.vault.root.join(rel)) {
+                if let Ok(doc) = crate::todo::TodoDoc::parse_json(&raw) {
+                    render_todo_preview(f, inner, rel, &doc, app);
+                }
             }
         }
         FileKind::Base => {

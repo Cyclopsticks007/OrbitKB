@@ -617,6 +617,7 @@ async fn run_tui(app: &mut App) -> Result<()> {
             if let Some(cur) = app.active_file.clone() {
                 app.load_file(&cur, false);
             }
+            app.refresh_todos_state();
             app.refresh_bases_state();
             app.refresh_canvas_state();
             app.status_msg = format!("Returned from external $EDITOR ({})", abs_path.display());
@@ -675,6 +676,10 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
 
     match tab_name.to_ascii_lowercase().as_str() {
         "note" => app.tab = ActiveTab::Note,
+        "todos" | "todo" => {
+            app.refresh_todos_state();
+            app.tab = ActiveTab::Todos;
+        }
         "bases" | "base" => app.tab = ActiveTab::Bases,
         "mindmap" | "tree" => {
             app.tab = ActiveTab::MindMap;
@@ -757,25 +762,32 @@ QUICK CLI COMMANDS (`orbit` or `orbit-kb`)
   orbit remote          Launch with optional SSH & HTTP File Transfer enabled
 
 IN-APP GLOBAL SHORTCUTS
-  1..6                  Switch Tabs (1 Vault, 2 Note, 3 Bases, 4 Mind Map, 5 Settings, 6 Remote)
+  1..7                  Switch Tabs (1 Vault, 2 Note, 3 Todos, 4 Bases, 5 Mind Map, 6 Settings, 7 Remote)
   V / :vault            Open Orbit Vault Hub (switch, create standalone, link, or import vaults)
-  /                     Fuzzy Search (titles, YAML aliases, #tags, headings, full text)
-  :                     Command Palette (:vault, :new-vault, :add-vault, :import-vault, :daily, :update, :q)
+  /                     Fuzzy Search (titles, YAML aliases, #tags, headings, .todo tasks, full text)
+  :                     Command Palette (:vault, :todo, :new-vault, :add-vault, :import-vault, :daily, :update, :q)
   t / T / i            Cycle Orbit themes / icon sets (Unicode / Nerd Fonts / ASCII)
   Alt+D                Open or create today's Daily Note
   Alt+Left / Bksp      Navigate backward in [[Wikilink]] history
   ? / q                In-app Help Overlay / Quit
 
-TAB 4: MIND MAP, KNOWLEDGE GRAPH & .CANVAS
+TAB 3: TODOS (.todo CHECKLISTS & COMPLETION LOG)
+  O (Tab 1) / n / :todo Create a new .todo checklist file
+  Space / Enter / Click Check off task (records completion timestamp & history log)
+  a / e / x            Add task · Edit task text · Delete task
+  J / K / f / h        Reorder task down/up · Filter (All/Open/Done) · Toggle Activity Log
+  [ / ]                Switch between All Vault Todos and individual .todo files
+
+TAB 5: MIND MAP, KNOWLEDGE GRAPH & .CANVAS
   m                    Switch mode: Heading Mind Map -> [[Wikilink]] Graph -> Obsidian .canvas
   L / c / Space / e    Heading Map: Radial/Tree · Compact/Boxed · Fold branch · Fold/Expand all
   g / L / # / O / f    Graph: Local/Global · Force/Radial · #Tag nodes · Orphans · Live Filter
   a / A / e / c / x    Canvas: Add text · Add file · Edit · Connect · Delete · HJKL move
 
-TAB 5: SETTINGS, LAUNCHER & UPDATER
+TAB 6: SETTINGS, LAUNCHER & UPDATER
   [V] Switch Vault · [U] Check / Install Update · [I] Install `orbit` & Spotlight Launcher · [s] Save
 
-TAB 6: REMOTE / SSH ACCESS (OPTIONAL — OFF BY DEFAULT)
+TAB 7: REMOTE / SSH ACCESS (OPTIONAL — OFF BY DEFAULT)
   [E] Enable/Disable Remote Server · [d] Share Link · [Z] Vault .zip · [P] Web Portal · [U] Tunnel URL
 "#
     );

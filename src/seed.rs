@@ -284,6 +284,7 @@ fn copy_dir_recursive(
 pub fn seed_sample_vault(root: &Path) -> Result<()> {
     fs::create_dir_all(root.join("Projects"))?;
     fs::create_dir_all(root.join("Notes"))?;
+    fs::create_dir_all(root.join("Todos"))?;
     fs::create_dir_all(root.join("Bases"))?;
     fs::create_dir_all(root.join("Canvases"))?;
     fs::create_dir_all(root.join("Attachments"))?;
@@ -701,6 +702,60 @@ views:
         };
     }
     img.save(root.join("Attachments/orbit-badge.png"))?;
+
+    // 12. Todos/Orbit Setup.todo — Interactive checklist with recorded completion timestamps!
+    fs::write(
+        root.join("Todos/Orbit Setup.todo"),
+        r#"{
+  "version": 1,
+  "title": "Orbit Setup",
+  "created_at": "2026-12-08T09:00:00-08:00",
+  "updated_at": "2026-12-08T10:15:00-08:00",
+  "items": [
+    {
+      "id": "t_1",
+      "text": "Point Orbit KB at your vault folder",
+      "done": true,
+      "created_at": "2026-12-08T09:00:00-08:00",
+      "completed_at": "2026-12-08T09:12:00-08:00",
+      "history": [
+        { "action": "created", "at": "2026-12-08T09:00:00-08:00" },
+        { "action": "checked", "at": "2026-12-08T09:12:00-08:00" }
+      ]
+    },
+    {
+      "id": "t_2",
+      "text": "Try checking off a task with Space or mouse click",
+      "done": true,
+      "created_at": "2026-12-08T09:05:00-08:00",
+      "completed_at": "2026-12-08T10:15:00-08:00",
+      "history": [
+        { "action": "created", "at": "2026-12-08T09:05:00-08:00" },
+        { "action": "checked", "at": "2026-12-08T10:15:00-08:00" }
+      ]
+    },
+    {
+      "id": "t_3",
+      "text": "Press [a] to add your own task to this checklist",
+      "done": false,
+      "created_at": "2026-12-08T09:10:00-08:00",
+      "history": [
+        { "action": "created", "at": "2026-12-08T09:10:00-08:00" }
+      ]
+    },
+    {
+      "id": "t_4",
+      "text": "Press [n] or :todo to start a new .todo checklist",
+      "done": false,
+      "created_at": "2026-12-08T09:10:00-08:00",
+      "history": [
+        { "action": "created", "at": "2026-12-08T09:10:00-08:00" }
+      ]
+    }
+  ]
+}
+"#,
+    )?;
 
     Ok(())
 }

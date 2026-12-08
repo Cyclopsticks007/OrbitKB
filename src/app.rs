@@ -23,6 +23,7 @@ use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind
 use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode};
 use crate::seed::{VaultTemplate, create_orbit_vault, import_vault_into_orbit};
 use crate::theme::{IconSet, Theme};
+use crate::todo::{TodoActivityEntry, TodoDoc, TodoFilter, TodoItem};
 use crate::transfer::{
     ShareEntry, TransferEvent, TransferRegistry, copy_to_system_clipboard, spawn_transfer_server,
     spawn_url_fetch,
@@ -37,6 +38,7 @@ use crate::yaml::{YamlValue, extract_frontmatter, replace_frontmatter};
 pub enum ActiveTab {
     Vault,
     Note,
+    Todos,
     Bases,
     MindMap,
     Settings,
@@ -44,9 +46,10 @@ pub enum ActiveTab {
 }
 
 impl ActiveTab {
-    pub const ALL: [ActiveTab; 6] = [
+    pub const ALL: [ActiveTab; 7] = [
         ActiveTab::Vault,
         ActiveTab::Note,
+        ActiveTab::Todos,
         ActiveTab::Bases,
         ActiveTab::MindMap,
         ActiveTab::Settings,
@@ -57,10 +60,11 @@ impl ActiveTab {
         match self {
             ActiveTab::Vault => 0,
             ActiveTab::Note => 1,
-            ActiveTab::Bases => 2,
-            ActiveTab::MindMap => 3,
-            ActiveTab::Settings => 4,
-            ActiveTab::Transfers => 5,
+            ActiveTab::Todos => 2,
+            ActiveTab::Bases => 3,
+            ActiveTab::MindMap => 4,
+            ActiveTab::Settings => 5,
+            ActiveTab::Transfers => 6,
         }
     }
 
@@ -68,10 +72,11 @@ impl ActiveTab {
         match self {
             ActiveTab::Vault => "1 Vault",
             ActiveTab::Note => "2 Note",
-            ActiveTab::Bases => "3 Bases",
-            ActiveTab::MindMap => "4 Mind Map",
-            ActiveTab::Settings => "5 Settings",
-            ActiveTab::Transfers => "6 Remote",
+            ActiveTab::Todos => "3 Todos",
+            ActiveTab::Bases => "4 Bases",
+            ActiveTab::MindMap => "5 Mind Map",
+            ActiveTab::Settings => "6 Settings",
+            ActiveTab::Transfers => "7 Remote",
         }
     }
 }
@@ -266,6 +271,9 @@ pub fn sanitize_vault_folder_name(raw: &str) -> String {
 pub enum InputAction {
     NewNote,
     NewFolder,
+    NewTodo,
+    AddTodoItem { file_rel: String },
+    EditTodoItem { file_rel: String, item_idx: usize },
     NewBase,
     NewCanvas,
     RenameFile(String),
@@ -308,6 +316,16 @@ pub enum ClickTarget {
     JumpToNoteLine(usize),
     OpenFile(String),
     TreeRow(usize),
+    SelectTodoList(usize),
+    SelectTodoRow(usize),
+    ToggleTodoItem {
+        file_rel: String,
+        item_idx: usize,
+    },
+    SetTodoFilter(TodoFilter),
+    ToggleTodoLog,
+    CreateNewTodo,
+    AddTodoItem,
     SelectBaseFile(usize),
     SelectBaseView(usize),
     CycleBaseLayout,
@@ -326,6 +344,14 @@ pub enum ClickTarget {
     SelectTheme(String),
     TriggerUpdateAction,
     TriggerInstallLauncher,
+}
+
+#[derive(Debug, Clone)]
+pub struct VisibleTodoRow {
+    pub file_rel: String,
+    pub list_title: String,
+    pub item_idx: usize,
+    pub item: TodoItem,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +553,14 @@ pub struct App {
     pub nav_forward_stack: Vec<String>,
     pub editor: Option<TextEditor>,
 
+    // Todos tab state
+    pub todo_docs: Vec<(String, TodoDoc)>,
+    /// `0` = All Vault Todos, `1..=todo_docs.len()` = specific `.todo` list
+    pub selected_todo_list_idx: usize,
+    pub todo_item_cursor: usize,
+    pub todo_filter: TodoFilter,
+    pub todo_show_log: bool,
+
     // Bases tab state
     pub selected_base_idx: usize,
     pub active_base_spec: Option<(String, BaseSpec)>,
@@ -615,6 +649,11 @@ impl App {
             nav_back_stack: Vec::new(),
             nav_forward_stack: Vec::new(),
             editor: None,
+            todo_docs: Vec::new(),
+            selected_todo_list_idx: 0,
+            todo_item_cursor: 0,
+            todo_filter: TodoFilter::All,
+            todo_show_log: true,
             selected_base_idx: 0,
             active_base_spec: None,
             base_view_idx: 0,
@@ -675,6 +714,7 @@ impl App {
         if let Some(rel) = initial_note {
             app.load_file(&rel, false);
         }
+        app.refresh_todos_state();
         app.refresh_bases_state();
         app.refresh_canvas_state();
         app.refresh_mindmap_and_graph();
@@ -1001,6 +1041,17 @@ impl App {
                 self.mind_pan = (0, 0);
                 self.refresh_mindmap_and_graph();
             }
+            FileKind::Todo => {
+                self.refresh_todos_state();
+                if let Some(pos) = self
+                    .todo_docs
+                    .iter()
+                    .position(|(p, _)| p == rel_path)
+                {
+                    self.selected_todo_list_idx = pos + 1;
+                    self.todo_item_cursor = 0;
+                }
+            }
             FileKind::Base => {
                 if let Some(pos) = self
                     .vault
@@ -1041,6 +1092,10 @@ impl App {
         self.load_file(rel_path, push_history);
         match kind {
             Some(FileKind::Markdown) => self.tab = ActiveTab::Note,
+            Some(FileKind::Todo) => {
+                self.refresh_todos_state();
+                self.tab = ActiveTab::Todos;
+            }
             Some(FileKind::Base) => self.tab = ActiveTab::Bases,
             Some(FileKind::Canvas) => {
                 self.mind_mode = MindMapSubMode::CanvasBoard;
@@ -1188,6 +1243,9 @@ impl App {
         if let Some(rel) = initial_note {
             self.load_file(&rel, false);
         }
+        self.selected_todo_list_idx = 0;
+        self.todo_item_cursor = 0;
+        self.refresh_todos_state();
         self.refresh_bases_state();
         self.refresh_canvas_state();
         self.refresh_mindmap_and_graph();
@@ -1218,6 +1276,202 @@ impl App {
                 self.config.server.bind_addr
             );
         }
+    }
+
+    pub fn refresh_todos_state(&mut self) {
+        let mut docs = Vec::new();
+        let todo_files: Vec<(String, String)> = self
+            .vault
+            .todo_files()
+            .iter()
+            .map(|f| (f.rel_path.clone(), f.stem.clone()))
+            .collect();
+        for (rel, stem) in todo_files {
+            let abs = self.vault.root.join(&rel);
+            if let Ok(raw) = std::fs::read_to_string(&abs) {
+                let mut doc = TodoDoc::parse_json(&raw).unwrap_or_else(|_| TodoDoc::new(&stem));
+                if doc.title.trim().is_empty() {
+                    doc.title = stem;
+                }
+                docs.push((rel, doc));
+            }
+        }
+        self.todo_docs = docs;
+        if self.selected_todo_list_idx > self.todo_docs.len() {
+            self.selected_todo_list_idx = 0;
+        }
+        let vis_len = self.visible_todo_rows().len();
+        if vis_len == 0 {
+            self.todo_item_cursor = 0;
+        } else if self.todo_item_cursor >= vis_len {
+            self.todo_item_cursor = vis_len - 1;
+        }
+    }
+
+    pub fn todo_doc_for(&self, rel_path: &str) -> Option<&TodoDoc> {
+        self.todo_docs
+            .iter()
+            .find(|(p, _)| p == rel_path)
+            .map(|(_, d)| d)
+    }
+
+    pub fn visible_todo_rows(&self) -> Vec<VisibleTodoRow> {
+        let mut out = Vec::new();
+        if self.selected_todo_list_idx == 0 {
+            for (rel, doc) in &self.todo_docs {
+                for (item_idx, item) in doc.items.iter().enumerate() {
+                    if self.todo_filter.matches(item.done) {
+                        out.push(VisibleTodoRow {
+                            file_rel: rel.clone(),
+                            list_title: doc.title.clone(),
+                            item_idx,
+                            item: item.clone(),
+                        });
+                    }
+                }
+            }
+        } else if let Some((rel, doc)) = self.todo_docs.get(self.selected_todo_list_idx - 1) {
+            for (item_idx, item) in doc.items.iter().enumerate() {
+                if self.todo_filter.matches(item.done) {
+                    out.push(VisibleTodoRow {
+                        file_rel: rel.clone(),
+                        list_title: doc.title.clone(),
+                        item_idx,
+                        item: item.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn active_todo_counts(&self) -> (usize, usize) {
+        if self.selected_todo_list_idx == 0 {
+            self.todo_docs.iter().fold((0, 0), |(d, t), (_, doc)| {
+                let (dd, tt) = doc.counts();
+                (d + dd, t + tt)
+            })
+        } else if let Some((_, doc)) = self.todo_docs.get(self.selected_todo_list_idx - 1) {
+            doc.counts()
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn active_todo_activity(&self) -> Vec<TodoActivityEntry> {
+        let mut out = Vec::new();
+        if self.selected_todo_list_idx == 0 {
+            for (_, doc) in &self.todo_docs {
+                out.extend(doc.activity_entries(Some(&doc.title)));
+            }
+            out.sort_by(|a, b| b.at.cmp(&a.at));
+        } else if let Some((_, doc)) = self.todo_docs.get(self.selected_todo_list_idx - 1) {
+            out = doc.activity_entries(None);
+        }
+        out
+    }
+
+    fn save_todo_doc(&mut self, file_rel: &str, doc: &TodoDoc) -> Result<()> {
+        let json = doc.to_pretty_json()?;
+        self.vault.save_text_file(file_rel, &json)?;
+        self.refresh_todos_state();
+        Ok(())
+    }
+
+    pub fn toggle_todo_item(&mut self, file_rel: &str, item_idx: usize) {
+        let Some(mut doc) = self.todo_doc_for(file_rel).cloned() else {
+            return;
+        };
+        if let Some(now_done) = doc.toggle_item(item_idx) {
+            let text = doc
+                .items
+                .get(item_idx)
+                .map(|i| i.text.clone())
+                .unwrap_or_default();
+            let completed_ts = doc
+                .items
+                .get(item_idx)
+                .and_then(|i| i.completed_at.as_deref())
+                .map(crate::todo::format_todo_timestamp);
+            if let Err(e) = self.save_todo_doc(file_rel, &doc) {
+                self.status_msg = format!("Failed to save todo: {}", e);
+                return;
+            }
+            if now_done {
+                self.status_msg = format!(
+                    "☑ Completed '{}' ({})",
+                    text,
+                    completed_ts.unwrap_or_else(|| "recorded".to_string())
+                );
+            } else {
+                self.status_msg = format!("☐ Reopened '{}' (logged in history)", text);
+            }
+        }
+    }
+
+    pub fn open_new_todo_dialog(&mut self, use_tree_folder: bool) {
+        let default_val = if use_tree_folder {
+            let prefix = self.selected_tree_folder();
+            if prefix.is_empty() {
+                "Todos/".to_string()
+            } else {
+                prefix
+            }
+        } else {
+            "Todos/".to_string()
+        };
+        self.modal = ModalOverlay::InputDialog {
+            title: "New ToDo Checklist (.todo)".to_string(),
+            prompt: "Type path (e.g. Launch Checklist — .todo added automatically):".to_string(),
+            value: default_val,
+            action: InputAction::NewTodo,
+        };
+    }
+
+    pub fn open_add_todo_item_dialog(&mut self) {
+        let target_rel = if self.selected_todo_list_idx > 0 {
+            self.todo_docs
+                .get(self.selected_todo_list_idx - 1)
+                .map(|(p, _)| p.clone())
+        } else {
+            let rows = self.visible_todo_rows();
+            rows.get(self.todo_item_cursor)
+                .map(|r| r.file_rel.clone())
+                .or_else(|| self.todo_docs.first().map(|(p, _)| p.clone()))
+        };
+
+        let Some(file_rel) = target_rel else {
+            self.open_new_todo_dialog(false);
+            return;
+        };
+
+        let list_title = self
+            .todo_doc_for(&file_rel)
+            .map(|d| d.title.clone())
+            .unwrap_or_else(|| file_rel.clone());
+
+        self.modal = ModalOverlay::InputDialog {
+            title: format!("Add Task to '{}'", list_title),
+            prompt: "Task description:".to_string(),
+            value: String::new(),
+            action: InputAction::AddTodoItem { file_rel },
+        };
+    }
+
+    pub fn open_edit_todo_item_dialog(&mut self) {
+        let rows = self.visible_todo_rows();
+        let Some(row) = rows.get(self.todo_item_cursor) else {
+            return;
+        };
+        self.modal = ModalOverlay::InputDialog {
+            title: "Edit ToDo Task".to_string(),
+            prompt: "Update task description:".to_string(),
+            value: row.item.text.clone(),
+            action: InputAction::EditTodoItem {
+                file_rel: row.file_rel.clone(),
+                item_idx: row.item_idx,
+            },
+        };
     }
 
     pub fn refresh_bases_state(&mut self) {
@@ -1364,6 +1618,7 @@ impl App {
         ed.dirty = false;
         self.vault.save_text_file(&rel, &content)?;
         self.load_file(&rel, false);
+        self.refresh_todos_state();
         self.refresh_bases_state();
         self.refresh_canvas_state();
         if formatted_count > 0 {
@@ -1522,20 +1777,25 @@ impl App {
                 return;
             }
             KeyCode::Char('3') => {
+                self.refresh_todos_state();
+                self.tab = ActiveTab::Todos;
+                return;
+            }
+            KeyCode::Char('4') => {
                 self.refresh_bases_state();
                 self.tab = ActiveTab::Bases;
                 return;
             }
-            KeyCode::Char('4') => {
+            KeyCode::Char('5') => {
                 self.refresh_mindmap_and_graph();
                 self.tab = ActiveTab::MindMap;
                 return;
             }
-            KeyCode::Char('5') => {
+            KeyCode::Char('6') => {
                 self.tab = ActiveTab::Settings;
                 return;
             }
-            KeyCode::Char('6') => {
+            KeyCode::Char('7') => {
                 self.tab = ActiveTab::Transfers;
                 return;
             }
@@ -1586,6 +1846,7 @@ impl App {
         match self.tab {
             ActiveTab::Vault => self.handle_vault_tab_key(key),
             ActiveTab::Note => self.handle_note_tab_key(key),
+            ActiveTab::Todos => self.handle_todos_tab_key(key),
             ActiveTab::Bases => self.handle_bases_tab_key(key),
             ActiveTab::MindMap => self.handle_mindmap_tab_key(key),
             ActiveTab::Transfers => self.handle_transfers_tab_key(key),
@@ -1682,6 +1943,10 @@ impl App {
                         self.note_scroll = self.note_scroll.saturating_add(3);
                     }
                 }
+                ActiveTab::Todos => {
+                    let max = self.visible_todo_rows().len().saturating_sub(1);
+                    self.todo_item_cursor = (self.todo_item_cursor + 1).min(max);
+                }
                 ActiveTab::MindMap => match self.mind_mode {
                     MindMapSubMode::HeadingTree => self.mind_pan.1 += 2,
                     MindMapSubMode::KnowledgeGraph => {
@@ -1711,6 +1976,9 @@ impl App {
                         self.note_scroll = self.note_scroll.saturating_sub(3);
                     }
                 }
+                ActiveTab::Todos => {
+                    self.todo_item_cursor = self.todo_item_cursor.saturating_sub(1);
+                }
                 ActiveTab::MindMap => match self.mind_mode {
                     MindMapSubMode::HeadingTree => self.mind_pan.1 = (self.mind_pan.1 - 2).max(0),
                     MindMapSubMode::KnowledgeGraph => {
@@ -1730,7 +1998,9 @@ impl App {
         match target {
             ClickTarget::SwitchTab(t) => {
                 self.tab = t;
-                if t == ActiveTab::Bases {
+                if t == ActiveTab::Todos {
+                    self.refresh_todos_state();
+                } else if t == ActiveTab::Bases {
                     self.refresh_bases_state();
                 } else if t == ActiveTab::MindMap {
                     self.refresh_mindmap_and_graph();
@@ -1771,6 +2041,48 @@ impl App {
                         self.load_file(&p, false);
                     }
                 }
+            }
+            ClickTarget::SelectTodoList(idx) => {
+                self.selected_todo_list_idx = idx.min(self.todo_docs.len());
+                self.todo_item_cursor = 0;
+                if idx > 0 {
+                    if let Some((rel, _)) = self.todo_docs.get(idx - 1) {
+                        self.active_file = Some(rel.clone());
+                    }
+                }
+            }
+            ClickTarget::SelectTodoRow(idx) => {
+                let rows = self.visible_todo_rows();
+                if let Some(row) = rows.get(idx) {
+                    let already = self.todo_item_cursor == idx;
+                    self.todo_item_cursor = idx;
+                    if already {
+                        let rel = row.file_rel.clone();
+                        let item_idx = row.item_idx;
+                        self.toggle_todo_item(&rel, item_idx);
+                    }
+                }
+            }
+            ClickTarget::ToggleTodoItem { file_rel, item_idx } => {
+                self.toggle_todo_item(&file_rel, item_idx);
+            }
+            ClickTarget::SetTodoFilter(filter) => {
+                self.todo_filter = filter;
+                self.todo_item_cursor = 0;
+                self.status_msg = format!("ToDo filter → {}", filter.label());
+            }
+            ClickTarget::ToggleTodoLog => {
+                self.todo_show_log = !self.todo_show_log;
+                self.status_msg = format!(
+                    "Activity Log {}",
+                    if self.todo_show_log { "shown" } else { "hidden" }
+                );
+            }
+            ClickTarget::CreateNewTodo => {
+                self.open_new_todo_dialog(false);
+            }
+            ClickTarget::AddTodoItem => {
+                self.open_add_todo_item_dialog();
             }
             ClickTarget::SelectBaseFile(idx) => {
                 self.selected_base_idx = idx;
@@ -1990,6 +2302,9 @@ impl App {
             KeyCode::Char('N') => {
                 self.open_new_folder_dialog();
             }
+            KeyCode::Char('O') => {
+                self.open_new_todo_dialog(true);
+            }
             KeyCode::Char('B') => {
                 let prefix = self.selected_tree_folder();
                 let default_val = if prefix.is_empty() {
@@ -2051,6 +2366,8 @@ impl App {
                         let rel = row.rel_path.clone();
                         match self.vault.trash_file(&rel) {
                             Ok(_) => {
+                                self.refresh_todos_state();
+                                self.refresh_bases_state();
                                 self.status_msg =
                                     format!("Moved '{}' safely to .orbit-kb/trash/", rel);
                             }
@@ -2069,6 +2386,7 @@ impl App {
             }
             KeyCode::Char('R') => {
                 let _ = self.vault.rescan();
+                self.refresh_todos_state();
                 self.refresh_bases_state();
                 self.refresh_canvas_state();
                 self.refresh_mindmap_and_graph();
@@ -2603,6 +2921,148 @@ impl App {
         items.dedup();
         items.truncate(8);
         items
+    }
+
+    fn handle_todos_tab_key(&mut self, key: KeyEvent) {
+        let total_lists = self.todo_docs.len() + 1; // 0 = All Vault Todos, 1..=N = individual files
+        let rows = self.visible_todo_rows();
+
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if !rows.is_empty() {
+                    self.todo_item_cursor = (self.todo_item_cursor + 1).min(rows.len() - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.todo_item_cursor = self.todo_item_cursor.saturating_sub(1);
+            }
+            KeyCode::Char(']') => {
+                if total_lists > 1 {
+                    self.selected_todo_list_idx = (self.selected_todo_list_idx + 1) % total_lists;
+                    self.todo_item_cursor = 0;
+                    if self.selected_todo_list_idx > 0 {
+                        if let Some((rel, _)) = self.todo_docs.get(self.selected_todo_list_idx - 1) {
+                            self.active_file = Some(rel.clone());
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('[') => {
+                if total_lists > 1 {
+                    self.selected_todo_list_idx =
+                        (self.selected_todo_list_idx + total_lists - 1) % total_lists;
+                    self.todo_item_cursor = 0;
+                    if self.selected_todo_list_idx > 0 {
+                        if let Some((rel, _)) = self.todo_docs.get(self.selected_todo_list_idx - 1) {
+                            self.active_file = Some(rel.clone());
+                        }
+                    }
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some(row) = rows.get(self.todo_item_cursor) {
+                    let rel = row.file_rel.clone();
+                    let idx = row.item_idx;
+                    self.toggle_todo_item(&rel, idx);
+                }
+            }
+            KeyCode::Char('a') => {
+                self.open_add_todo_item_dialog();
+            }
+            KeyCode::Char('e') => {
+                self.open_edit_todo_item_dialog();
+            }
+            KeyCode::Char('E') => {
+                let rel = if self.selected_todo_list_idx > 0 {
+                    self.todo_docs
+                        .get(self.selected_todo_list_idx - 1)
+                        .map(|(p, _)| p.clone())
+                } else {
+                    rows.get(self.todo_item_cursor)
+                        .map(|r| r.file_rel.clone())
+                };
+                if let Some(rel) = rel {
+                    self.pending_external_editor = Some((self.vault.root.join(&rel), 1));
+                }
+            }
+            KeyCode::Char('J') => {
+                if self.selected_todo_list_idx == 0 {
+                    self.status_msg =
+                        "Select a specific .todo list in the sidebar to reorder tasks.".to_string();
+                    return;
+                }
+                if self.todo_filter != TodoFilter::All {
+                    self.status_msg =
+                        "Switch filter to [All] to reorder tasks cleanly.".to_string();
+                    return;
+                }
+                if let Some(row) = rows.get(self.todo_item_cursor) {
+                    let rel = row.file_rel.clone();
+                    let idx = row.item_idx;
+                    if let Some(mut doc) = self.todo_doc_for(&rel).cloned() {
+                        if let Some(new_idx) = doc.move_item_down(idx) {
+                            if self.save_todo_doc(&rel, &doc).is_ok() {
+                                self.todo_item_cursor = new_idx;
+                                self.status_msg = "Moved task down.".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('K') => {
+                if self.selected_todo_list_idx == 0 {
+                    self.status_msg =
+                        "Select a specific .todo list in the sidebar to reorder tasks.".to_string();
+                    return;
+                }
+                if self.todo_filter != TodoFilter::All {
+                    self.status_msg =
+                        "Switch filter to [All] to reorder tasks cleanly.".to_string();
+                    return;
+                }
+                if let Some(row) = rows.get(self.todo_item_cursor) {
+                    let rel = row.file_rel.clone();
+                    let idx = row.item_idx;
+                    if let Some(mut doc) = self.todo_doc_for(&rel).cloned() {
+                        if let Some(new_idx) = doc.move_item_up(idx) {
+                            if self.save_todo_doc(&rel, &doc).is_ok() {
+                                self.todo_item_cursor = new_idx;
+                                self.status_msg = "Moved task up.".to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(row) = rows.get(self.todo_item_cursor) {
+                    let rel = row.file_rel.clone();
+                    let idx = row.item_idx;
+                    if let Some(mut doc) = self.todo_doc_for(&rel).cloned() {
+                        if let Some(removed) = doc.remove_item(idx) {
+                            if self.save_todo_doc(&rel, &doc).is_ok() {
+                                self.status_msg = format!("Removed task '{}'", removed.text);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                self.todo_filter = self.todo_filter.next();
+                self.todo_item_cursor = 0;
+                self.status_msg = format!("ToDo filter → {}", self.todo_filter.label());
+            }
+            KeyCode::Char('h') => {
+                self.todo_show_log = !self.todo_show_log;
+                self.status_msg = format!(
+                    "Activity Log {}",
+                    if self.todo_show_log { "shown" } else { "hidden" }
+                );
+            }
+            KeyCode::Char('n') | KeyCode::Char('O') => {
+                self.open_new_todo_dialog(false);
+            }
+            _ => {}
+        }
     }
 
     fn handle_bases_tab_key(&mut self, key: KeyEvent) {
@@ -4431,6 +4891,74 @@ impl App {
                     Err(e) => self.status_msg = format!("Folder create error: {}", e),
                 }
             }
+            InputAction::NewTodo => {
+                let cleaned = val.trim().trim_end_matches('/');
+                if cleaned.is_empty() {
+                    self.status_msg = "Please enter a todo checklist filename.".to_string();
+                    return;
+                }
+                let path = if cleaned.ends_with(".todo") {
+                    cleaned.to_string()
+                } else {
+                    format!("{}.todo", cleaned)
+                };
+                let stem = std::path::Path::new(&path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ToDo List");
+                let doc = TodoDoc::new(stem);
+                let json = doc.to_pretty_json().unwrap_or_default();
+                match self.vault.create_file(&path, &json) {
+                    Ok(rel) => {
+                        self.refresh_todos_state();
+                        self.select_tree_path(&rel);
+                        self.open_file_and_switch_tab(&rel, true);
+                        self.status_msg = format!(
+                            "☑ Created '{}' — press [a] to add your first task!",
+                            rel
+                        );
+                    }
+                    Err(e) => self.status_msg = format!("Create error: {}", e),
+                }
+            }
+            InputAction::AddTodoItem { file_rel } => {
+                let cleaned = val.trim();
+                if cleaned.is_empty() {
+                    return;
+                }
+                if let Some(mut doc) = self.todo_doc_for(&file_rel).cloned() {
+                    let new_idx = doc.add_item(cleaned);
+                    match self.save_todo_doc(&file_rel, &doc) {
+                        Ok(_) => {
+                            let vis = self.visible_todo_rows();
+                            if let Some(pos) = vis
+                                .iter()
+                                .position(|r| r.file_rel == file_rel && r.item_idx == new_idx)
+                            {
+                                self.todo_item_cursor = pos;
+                            }
+                            self.status_msg = format!("+ Added task '{}'", cleaned);
+                        }
+                        Err(e) => self.status_msg = format!("Save error: {}", e),
+                    }
+                }
+            }
+            InputAction::EditTodoItem { file_rel, item_idx } => {
+                let cleaned = val.trim();
+                if cleaned.is_empty() {
+                    return;
+                }
+                if let Some(mut doc) = self.todo_doc_for(&file_rel).cloned() {
+                    if doc.edit_item(item_idx, cleaned) {
+                        match self.save_todo_doc(&file_rel, &doc) {
+                            Ok(_) => {
+                                self.status_msg = format!("✎ Updated task '{}'", cleaned);
+                            }
+                            Err(e) => self.status_msg = format!("Save error: {}", e),
+                        }
+                    }
+                }
+            }
             InputAction::NewBase => {
                 let path = if val.ends_with(".base") {
                     val.to_string()
@@ -4487,6 +5015,8 @@ views:
             }
             InputAction::RenameFile(old_rel) => match self.vault.rename_file(&old_rel, val) {
                 Ok((new_rel, updated_links)) => {
+                    self.refresh_todos_state();
+                    self.refresh_bases_state();
                     self.load_file(&new_rel, false);
                     self.status_msg = format!(
                         "✓ Renamed to '{}' (updated {} [[wikilink{}]] across vault)",
@@ -4649,6 +5179,18 @@ views:
                     self.open_new_note_dialog();
                 } else {
                     self.complete_input_action(InputAction::NewNote, arg);
+                }
+            }
+            "todo" | "todos" | "new-todo" => {
+                if arg.is_empty() {
+                    self.open_new_todo_dialog(false);
+                } else {
+                    let target = if arg.contains('/') {
+                        arg.to_string()
+                    } else {
+                        format!("Todos/{}", arg)
+                    };
+                    self.complete_input_action(InputAction::NewTodo, &target);
                 }
             }
             "mkdir" | "folder" | "new-folder" => {
@@ -4906,6 +5448,43 @@ views:
                         subtitle,
                         score,
                         line: matched_line.map(|(l, _)| l),
+                    });
+                }
+            } else if f.kind == FileKind::Todo {
+                if let Some(doc) = self.todo_doc_for(&f.rel_path) {
+                    let mut best_score = matcher.fuzzy_match(&doc.title, q).map(|s| s + 50);
+                    if let Some(s) = matcher.fuzzy_match(&f.rel_path, q) {
+                        best_score = Some(best_score.map_or(s + 30, |b| b.max(s + 30)));
+                    }
+                    let q_lower = q.to_ascii_lowercase();
+                    let mut matched_item: Option<String> = None;
+                    for it in &doc.items {
+                        if it.text.to_ascii_lowercase().contains(&q_lower) {
+                            let mark = if it.done { "☑" } else { "☐" };
+                            matched_item = Some(format!("{} {}", mark, it.text));
+                            best_score = Some(best_score.unwrap_or(20) + 15);
+                            break;
+                        }
+                    }
+                    if let Some(score) = best_score {
+                        let (done, total) = doc.counts();
+                        let subtitle = matched_item
+                            .unwrap_or_else(|| format!("{}  ({}/{} done)", f.rel_path, done, total));
+                        hits.push(SearchHit {
+                            rel_path: f.rel_path.clone(),
+                            title: format!("☑ {}", doc.title),
+                            subtitle,
+                            score,
+                            line: None,
+                        });
+                    }
+                } else if let Some(score) = matcher.fuzzy_match(&f.rel_path, q) {
+                    hits.push(SearchHit {
+                        rel_path: f.rel_path.clone(),
+                        title: f.name.clone(),
+                        subtitle: f.rel_path.clone(),
+                        score,
+                        line: None,
                     });
                 }
             } else if let Some(score) = matcher.fuzzy_match(&f.rel_path, q) {

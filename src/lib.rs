@@ -7,6 +7,7 @@ pub mod markdown;
 pub mod mindmap;
 pub mod seed;
 pub mod theme;
+pub mod todo;
 pub mod transfer;
 pub mod ui;
 pub mod update;

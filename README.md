@@ -29,7 +29,7 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 
 ### 100% Obsidian Vault Compatible (Zero Lock-In)
 - Works directly on your existing Obsidian vault directory — no import step, no proprietary database.
-- Reads and writes plain `.md` files, YAML frontmatter, `[[Wikilinks]]`, `![[Transclusions]]`, `#tags`, `.base` databases, `.canvas` spatial boards, and attachments cleanly.
+- Reads and writes plain `.md` files, YAML frontmatter, `[[Wikilinks]]`, `![[Transclusions]]`, `#tags`, `.todo` checklists, `.base` databases, `.canvas` spatial boards, and attachments cleanly.
 - Stores non-destructive app preferences and safe trash inside `.orbit-kb/`.
 
 ### Instant Clean Onboarding & Live Vault Switching
@@ -52,7 +52,12 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
    - Full JSON Canvas 1.0 `.canvas` reader & editor rendered with **crisp Unicode box-drawn cards** (honoring Obsidian color codes `1`–`6`), card type icons (`▤` text, `◈` file, `⌘` link), title dividers, and cleanly clipped word-wrapped preview text.
    - Routed orthogonal connectors with directional arrowheads, group frames, auto-fit zoom (`0`), pan (`w`/`s`/`h`/`l`), clickable cards, and live editing (`a` add text card, `A` add vault note card, `e` edit card, `c` connect edge, `x` delete card, `HJKL` nudge card position).
 
-### Obsidian `.base` Database Engine (`3 Bases`)
+### `.todo` Interactive Checklists & Completion History (`3 Todos`)
+- First-class human-readable JSON `.todo` files that record task `created_at`, `completed_at`, and a full chronological check/uncheck/edit **Activity Log**.
+- Dedicated `3 Todos` tab with **All Vault Todos** aggregation, visual progress bar, `All` / `Open` / `Done` filters (`f`), clickable checkboxes, quick-add (`a`), edit (`e`), reorder (`J`/`K`), and live interactive preview inside `1 Vault`.
+- Create new `.todo` lists anytime with **`O`** in `1 Vault`, **`n`** in `3 Todos`, or **`:todo <name>`** from anywhere.
+
+### Obsidian `.base` Database Engine (`4 Bases`)
 - Parses standalone `.base` YAML files and embedded ```` ```base ```` blocks inside Markdown notes.
 - Evaluates `filters` (`and`, `or`, `not`, `file.hasTag(...)`, `file.hasLink(...)`, `file.inFolder(...)`, comparisons), `formulas` (`if(...)`, arithmetic, `.toFixed(n)`, `.round(n)`), `groupBy`, `order`, and `summaries` (`Sum`, `Average`, `Count`, `Min`, `Max`).
 - Cycle between **Table**, **Cards**, **Kanban Board**, and **Grouped List** layouts with `v`.
@@ -194,11 +199,11 @@ You can also check or update manually anytime:
 
 | Key | Action |
 | :--- | :--- |
-| `1` – `6` | Switch Tabs: `1 Vault` · `2 Note` · `3 Bases` · `4 Mind Map` · `5 Settings` · `6 Remote` |
+| `1` – `7` | Switch Tabs: `1 Vault` · `2 Note` · `3 Todos` · `4 Bases` · `5 Mind Map` · `6 Settings` · `7 Remote` |
 | `Drag` / `y` / `Y` | Click-and-drag to select & copy text as displayed · `y` Copy selection/view · `Y` Copy All as displayed |
 | `V` | Open Vault Picker / switch vaults live |
-| `/` | Fuzzy Finder across titles, YAML `aliases`, `#tags`, headings & full text with live preview |
-| `:` | Command Prompt (`:vault`, `:new`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q`) |
+| `/` | Fuzzy Finder across titles, YAML `aliases`, `#tags`, `.todo` tasks, headings & full text with live preview |
+| `:` | Command Prompt (`:vault`, `:new`, `:todo`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q`) |
 | `t` / `T` | Cycle built-in Orbit themes forward / backward |
 | `i` | Cycle icon sets (`Unicode` → `Nerd Fonts` → `ASCII`) |
 | `Alt+D` | Open or create today's Daily Note |
@@ -212,7 +217,7 @@ You can also check or update manually anytime:
 | `j` / `k` / `↑` / `↓` | Move cursor & live-preview highlighted file |
 | `Enter` / `l` / `h` | Open file or expand / collapse folder |
 | `f` / `Esc` | Inline filter file tree / clear filter |
-| `n` / `B` / `C` | New Markdown note / `.base` database / `.canvas` board |
+| `n` / `O` / `B` / `C` | New Markdown note / `.todo` checklist / `.base` database / `.canvas` board |
 | `e` / `E` | Edit file in built-in editor / external `$EDITOR` |
 | `r` / `x` | Rename file (auto-refactors `[[Wikilinks]]` vault-wide!) / Move safely to `.orbit-kb/trash/` |
 | `u` / `R` | Fetch external `http(s)://` URL into vault / Re-index vault |
@@ -230,7 +235,18 @@ You can also check or update manually anytime:
 | `Space` | Toggle task checkboxes (`- [ ]` ↔ `- [x]`) |
 | `b` / `[` / `]` / `o` | Toggle Backlinks drawer, cycle backlinks, and open linking note |
 
-### Obsidian `.base` Databases (`3 Bases`)
+### `.todo` Checklists & Activity Log (`3 Todos`)
+
+| Key | Action |
+| :--- | :--- |
+| `[` / `]` | Switch between `All Vault Todos` and individual `.todo` files |
+| `Space` / `Enter` / Click | Check or uncheck task (records exact completion date/time & logs history) |
+| `a` / `e` / `x` | Add new task · Edit selected task · Delete task |
+| `J` / `K` | Reorder selected task down / up |
+| `f` / `h` | Cycle filter (`All` → `Open` → `Done`) · Toggle Activity Log drawer |
+| `n` / `E` | Create new `.todo` checklist · Edit raw `.todo` JSON in external `$EDITOR` |
+
+### Obsidian `.base` Databases (`4 Bases`)
 
 | Key | Action |
 | :--- | :--- |
@@ -265,7 +281,7 @@ orbit-kb update [--check]       # Check or install latest GitHub Release
 orbit-kb format-tables [PATH]   # Batch-format all Markdown tables in a vault
 orbit-kb themes                 # List built-in themes
 orbit-kb keys                   # Print full keyboard reference
-orbit-kb snapshot [PATH] --tab <vault|note|bases|mindmap|graph|canvas|settings|remote|setup>
+orbit-kb snapshot [PATH] --tab <vault|note|todos|bases|mindmap|graph|canvas|settings|remote|setup>
 ```
 
 ---
