@@ -404,6 +404,57 @@ impl VaultIndex {
         self.link_lookup.get(no_md).cloned()
     }
 
+    /// Resolve an image path referenced in a note (supports URL-encoded `%20`, relative `../` paths,
+    /// vault-relative paths, or bare filename lookup like `orbit-badge.png`).
+    pub fn resolve_image_target(&self, target: &str, note_folder: Option<&str>) -> Option<String> {
+        let decoded = percent_encoding::percent_decode_str(target.trim())
+            .decode_utf8_lossy()
+            .replace('\\', "/");
+        let cleaned = decoded.trim().trim_start_matches("./");
+        if cleaned.is_empty() || cleaned.starts_with("http://") || cleaned.starts_with("https://") {
+            return None;
+        }
+
+        // 1. Try relative to current note's folder (resolving `..` safely inside vault)
+        if let Some(folder) = note_folder.filter(|f| !f.is_empty()) {
+            let mut parts: Vec<&str> = folder.split('/').filter(|p| !p.is_empty()).collect();
+            let mut escaped = false;
+            for seg in cleaned.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        if parts.pop().is_none() {
+                            escaped = true;
+                            break;
+                        }
+                    }
+                    other => parts.push(other),
+                }
+            }
+            if !escaped && !parts.is_empty() {
+                let candidate = parts.join("/");
+                if let Some(found) = self.resolve_link_target(&candidate) {
+                    return Some(found);
+                }
+            }
+        }
+
+        // 2. Try vault-root relative path or bare filename lookup
+        let stripped = cleaned.trim_start_matches('/');
+        if let Some(found) = self.resolve_link_target(stripped) {
+            return Some(found);
+        }
+
+        // 3. Try filename stem/name fallback if path had leading `../` segments
+        if let Some((_, fname)) = stripped.rsplit_once('/') {
+            if let Some(found) = self.resolve_link_target(fname) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
     /// Find notes that mention `stem` or one of its `aliases` in plain text without `[[...]]`.
     pub fn unlinked_mentions(&self, target_rel: &str) -> Vec<BacklinkHit> {
         let Some(target_note) = self.notes.get(target_rel) else {
@@ -569,6 +620,13 @@ impl VaultIndex {
         if !self.expanded_dirs.remove(dir_rel) {
             self.expanded_dirs.insert(dir_rel.to_string());
         }
+    }
+
+    pub fn image_files(&self) -> Vec<&VaultFile> {
+        self.files
+            .iter()
+            .filter(|f| f.kind == FileKind::Image)
+            .collect()
     }
 
     pub fn todo_files(&self) -> Vec<&VaultFile> {

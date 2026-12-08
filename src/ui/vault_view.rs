@@ -10,6 +10,7 @@ use crate::ui::todo_view::render_todo_preview;
 use crate::vault::FileKind;
 use crate::vault::preview::{
     FilePreview, format_human_size, load_non_md_preview, render_binary_inspector_lines,
+    render_image_halfblocks_themed,
 };
 
 pub fn draw_vault_tab(f: &mut Frame, area: Rect, app: &App) {
@@ -262,6 +263,31 @@ fn draw_vault_right_preview(f: &mut Frame, area: Rect, app: &App) {
                     &mut lc,
                 ));
                 f.render_widget(Paragraph::new(lines).scroll((app.preview_scroll, 0)), inner);
+            }
+        }
+        FileKind::Image => {
+            let abs = app.vault.root.join(rel);
+            if let Some(FilePreview::ImageHalfBlocks {
+                width_px,
+                height_px,
+                mut lines,
+            }) = render_image_halfblocks_themed(
+                &abs,
+                inner.width.saturating_sub(2),
+                inner.height.saturating_sub(3),
+                app.theme.bg_panel,
+            ) {
+                lines.insert(
+                    0,
+                    Line::from(Span::styled(
+                        format!(
+                            " Truecolor Half-Block Image ({}×{} px) — [d] download · [I]/Ctrl+G embed in note ",
+                            width_px, height_px
+                        ),
+                        Style::default().fg(app.theme.accent),
+                    )),
+                );
+                f.render_widget(Paragraph::new(lines), inner);
             }
         }
         _ => {

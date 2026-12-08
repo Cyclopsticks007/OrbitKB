@@ -63,7 +63,8 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 - Cycle between **Table**, **Cards**, **Kanban Board**, and **Grouped List** layouts with `v`.
 
 ### Rich Markdown Reader, Built-in Split Editor & Smart Table Engine (`2 Note`)
-- **Built-in TUI Editor (`e`)**: Supports Vim modal keys (`Normal` / `Insert`, `dd`, `yy`, `p`, undo/redo) or standard editing, toggleable **live side-by-side Split Preview (`Ctrl+P`)**, and live **`[[` Wikilink autocomplete popup**. Or jump directly into your external `$EDITOR` (`E` / `:e!`).
+- **Built-in TUI Editor (`e`)**: Supports Vim modal keys (`Normal` / `Insert`, `dd`, `yy`, `p`, undo/redo) or standard editing, toggleable **live side-by-side Split Preview (`Ctrl+P`)**, **interactive Inline Image Picker (`Ctrl+G` / `I` / `:image`)**, and live **`[[` / `![[` autocomplete popup**. Or jump directly into your external `$EDITOR` (`E` / `:e!`).
+- **Inline Note Images**: Renders both Obsidian `![[image.png|size]]` (with `small`/`medium`/`large`/`full` or pixel widths like `|400`) and standard Markdown `![caption](path/to/image.png)` inline using cached, theme-aware truecolor Unicode half-blocks (`▀`) with clickable captions.
 - **Smart Table Finder & Formatter (`F` / `Ctrl+T` / `orbit-kb format-tables`)**: Detects standard pipe tables, jagged/missing-outer-pipe tables, headerless pipe blocks, TSVs, and CSVs; preserves `[[Target|Alias]]` wikilinks inside cells without breaking columns; renders crisp Unicode box tables in reader mode.
 - **YAML Frontmatter & Backlinks**: Collapsible Properties Card with `#tag` pills and interactive YAML Property Editor (`p`), plus incoming **Backlinks** drawer (`b`) and vault-wide automatic `[[Wikilink]]` refactoring when renaming notes (`r`).
 - **Multi-Format Vault Previews (`1 Vault`)**: Previews `.md`, `.base`, `.canvas`, `.csv`/`.tsv`, code/config files, truecolor Unicode half-block (`▀`) images (`.png`, `.jpg`, `.gif`, `.webp`), and binary/PDF metadata inspectors.
@@ -228,7 +229,8 @@ You can also check or update manually anytime:
 | :--- | :--- |
 | `e` / `E` | Open built-in split editor / external `$EDITOR` |
 | `F` / `Ctrl+T` | Smart Table Finder & Auto-Formatter |
-| `Ctrl+S` / `Ctrl+P` / `Ctrl+K` | Save buffer / Toggle live Split Preview / Insert 3×2 table skeleton (in editor) |
+| `Ctrl+S` / `Ctrl+P` / `Ctrl+G` / `Ctrl+K` | Save buffer / Toggle live Split Preview / Open Image Picker / Insert 3×2 table (in editor) |
+| `I` / `:image` | Open interactive Image Picker to embed vault images inline (`![[...]]` or `![...](...)`) |
 | `[[` | Trigger live `[[Wikilink]]` autocomplete popup (in Insert mode) |
 | `p` | Interactive YAML Frontmatter Property Editor |
 | `Tab` / `Enter` | Select & follow `[[Wikilinks]]` (creates missing notes on demand, or click directly!) |

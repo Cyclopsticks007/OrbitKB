@@ -372,6 +372,51 @@ impl TextEditor {
         self.dirty = true;
     }
 
+    /// Insert an inline image embed (`![[image.png]]` or `![caption](path)`) cleanly on its own line.
+    pub fn insert_image_embed(&mut self, embed_line: &str) {
+        self.save_undo();
+        let cur_empty = self
+            .lines
+            .get(self.cursor_row)
+            .map(|l| l.trim().is_empty())
+            .unwrap_or(false);
+        if cur_empty {
+            self.lines[self.cursor_row] = embed_line.to_string();
+            let next = self.cursor_row + 1;
+            self.lines.insert(next, String::new());
+            self.cursor_row = next;
+            self.cursor_col = 0;
+        } else {
+            let insert_at = (self.cursor_row + 1).min(self.lines.len());
+            self.lines.insert(insert_at, embed_line.to_string());
+            self.lines.insert(insert_at + 1, String::new());
+            self.cursor_row = insert_at + 1;
+            self.cursor_col = 0;
+        }
+        self.dirty = true;
+        self.autocomplete_idx = 0;
+    }
+
+    /// Returns `true` if the active unclosed `[[` is an embed (`![[`).
+    pub fn is_active_embed_query(&self) -> bool {
+        if self.mode != EditorMode::Insert {
+            return false;
+        }
+        let Some(line) = self.lines.get(self.cursor_row) else {
+            return false;
+        };
+        let byte_idx = char_to_byte_idx(line, self.cursor_col);
+        let prefix = &line[..byte_idx];
+        let Some(open_pos) = prefix.rfind("[[") else {
+            return false;
+        };
+        let after_open = &prefix[open_pos + 2..];
+        if after_open.contains("]]") || after_open.contains('\n') {
+            return false;
+        }
+        open_pos > 0 && prefix.as_bytes()[open_pos - 1] == b'!'
+    }
+
     /// If in `Insert` mode and typing inside an unclosed `[[query`, return `Some(query)`.
     pub fn active_wikilink_query(&self) -> Option<String> {
         if self.mode != EditorMode::Insert {

@@ -16,7 +16,9 @@ use crate::config::{
 use crate::editor::{EditorMode, TextEditor};
 use crate::launcher::install_self;
 use crate::markdown::tables::format_markdown_tables;
-use crate::markdown::{ParsedDocument, parse_markdown_document, toggle_task_on_line};
+use crate::markdown::{
+    ImageSizeHint, ParsedDocument, parse_markdown_document, toggle_task_on_line,
+};
 use crate::mindmap::canvas::CanvasDoc;
 use crate::mindmap::graph::{GraphOptions, KnowledgeGraph};
 use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind_tree};
@@ -89,6 +91,12 @@ pub enum ModalOverlay {
         query: String,
         selected: usize,
         results: Vec<SearchHit>,
+    },
+    ImagePicker {
+        query: String,
+        selected: usize,
+        size: Option<ImageSizeHint>,
+        use_markdown_syntax: bool,
     },
     CommandPrompt {
         input: String,
@@ -2545,6 +2553,9 @@ impl App {
             KeyCode::Char('n') => {
                 self.open_new_note_dialog();
             }
+            KeyCode::Char('I') => {
+                self.open_image_picker();
+            }
             _ => {}
         }
     }
@@ -2669,6 +2680,10 @@ impl App {
                         ed.insert_table_skeleton();
                         self.status_msg = "Inserted 3×2 Markdown table".to_string();
                     }
+                    return;
+                }
+                KeyCode::Char('g') => {
+                    self.open_image_picker();
                     return;
                 }
                 KeyCode::Char('p') => {
@@ -2895,6 +2910,106 @@ impl App {
         self.editor = None;
     }
 
+    pub fn open_image_picker(&mut self) {
+        if self.editor.is_none() {
+            let active_is_md = self
+                .active_file
+                .as_deref()
+                .map(|p| self.vault.notes.contains_key(p))
+                .unwrap_or(false);
+            if !active_is_md {
+                self.status_msg = "Open a Markdown note first to embed an image inline.".to_string();
+                return;
+            }
+        }
+        self.modal = ModalOverlay::ImagePicker {
+            query: String::new(),
+            selected: 0,
+            size: None,
+            use_markdown_syntax: false,
+        };
+    }
+
+    pub fn filtered_vault_images(&self, query: &str) -> Vec<crate::vault::VaultFile> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut imgs: Vec<crate::vault::VaultFile> = self
+            .vault
+            .image_files()
+            .into_iter()
+            .filter(|f| {
+                q.is_empty()
+                    || f.rel_path.to_ascii_lowercase().contains(&q)
+                    || f.name.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+        imgs.sort_by(|a, b| a.rel_path.to_ascii_lowercase().cmp(&b.rel_path.to_ascii_lowercase()));
+        imgs
+    }
+
+    pub fn format_image_embed(
+        &self,
+        img: &crate::vault::VaultFile,
+        size: Option<ImageSizeHint>,
+        use_markdown_syntax: bool,
+    ) -> String {
+        let duplicate_name = self
+            .vault
+            .image_files()
+            .iter()
+            .filter(|f| f.name.eq_ignore_ascii_case(&img.name))
+            .count()
+            > 1;
+        if use_markdown_syntax {
+            let size_part = size.map(|h| h.suffix()).unwrap_or("");
+            let encoded_path = img.rel_path.replace(' ', "%20");
+            format!("![{}{}]({})", img.stem, size_part, encoded_path)
+        } else {
+            let target = if duplicate_name {
+                img.rel_path.as_str()
+            } else {
+                img.name.as_str()
+            };
+            let size_part = size.map(|h| h.suffix()).unwrap_or("");
+            format!("![[{}{}]]", target, size_part)
+        }
+    }
+
+    pub fn insert_image_embed_into_active_note(&mut self, embed_line: &str, display_name: &str) {
+        if let Some(ed) = &mut self.editor {
+            ed.insert_image_embed(embed_line);
+            self.status_msg = format!(
+                "▣ Embedded '{}' at cursor (Ctrl+S to save)",
+                display_name
+            );
+            return;
+        }
+        let Some(rel) = self.active_file.clone() else {
+            return;
+        };
+        let Some(note) = self.vault.notes.get(&rel) else {
+            return;
+        };
+        let mut updated = note.raw_content.clone();
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        if !updated.ends_with("\n\n") {
+            updated.push('\n');
+        }
+        updated.push_str(embed_line);
+        updated.push('\n');
+        match self.vault.save_text_file(&rel, &updated) {
+            Ok(_) => {
+                self.load_file(&rel, false);
+                self.status_msg = format!("▣ Embedded '{}' inline into {}", display_name, rel);
+            }
+            Err(e) => {
+                self.status_msg = format!("Failed to embed image: {}", e);
+            }
+        }
+    }
+
     pub fn editor_wikilink_candidates(&self) -> Vec<String> {
         let Some(ed) = &self.editor else {
             return Vec::new();
@@ -2903,6 +3018,7 @@ impl App {
             return Vec::new();
         };
         let ql = q.to_ascii_lowercase();
+        let prefer_images = ed.is_active_embed_query();
         let mut items: Vec<String> = self
             .vault
             .notes
@@ -2917,7 +3033,17 @@ impl App {
             )
             .filter(|name| ql.is_empty() || name.to_ascii_lowercase().contains(&ql))
             .collect();
-        items.sort_by_key(|s| s.to_ascii_lowercase());
+        items.sort_by(|a, b| {
+            if prefer_images {
+                let a_img = crate::markdown::is_image_path(a);
+                let b_img = crate::markdown::is_image_path(b);
+                b_img
+                    .cmp(&a_img)
+                    .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            } else {
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+            }
+        });
         items.dedup();
         items.truncate(8);
         items
@@ -4216,6 +4342,145 @@ impl App {
                     }
                 }
             }
+            ModalOverlay::ImagePicker {
+                mut query,
+                mut selected,
+                mut size,
+                mut use_markdown_syntax,
+            } => {
+                let cycle_size = |cur: Option<ImageSizeHint>, forward: bool| -> Option<ImageSizeHint> {
+                    let order = [
+                        None,
+                        Some(ImageSizeHint::Small),
+                        Some(ImageSizeHint::Medium),
+                        Some(ImageSizeHint::Large),
+                        Some(ImageSizeHint::Full),
+                    ];
+                    let pos = order.iter().position(|x| *x == cur).unwrap_or(0);
+                    let next = if forward {
+                        (pos + 1) % order.len()
+                    } else {
+                        (pos + order.len() - 1) % order.len()
+                    };
+                    order[next]
+                };
+
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Down => {
+                        let count = self.filtered_vault_images(&query).len();
+                        if count > 0 {
+                            selected = (selected + 1) % count;
+                        }
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Up => {
+                        let count = self.filtered_vault_images(&query).len();
+                        if count > 0 {
+                            selected = (selected + count - 1) % count;
+                        }
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        let count = self.filtered_vault_images(&query).len();
+                        if count > 0 {
+                            selected = (selected + 1) % count;
+                        }
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        let count = self.filtered_vault_images(&query).len();
+                        if count > 0 {
+                            selected = (selected + count - 1) % count;
+                        }
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Right => {
+                        size = cycle_size(size, true);
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Left => {
+                        size = cycle_size(size, false);
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Tab => {
+                        use_markdown_syntax = !use_markdown_syntax;
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        let imgs = self.filtered_vault_images(&query);
+                        if let Some(img) = imgs.get(selected) {
+                            let embed = self.format_image_embed(img, size, use_markdown_syntax);
+                            self.insert_image_embed_into_active_note(&embed, &img.name);
+                        } else {
+                            self.status_msg = "No matching image selected.".to_string();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        selected = 0;
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.push(c);
+                        selected = 0;
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                    _ => {
+                        self.modal = ModalOverlay::ImagePicker {
+                            query,
+                            selected,
+                            size,
+                            use_markdown_syntax,
+                        };
+                    }
+                }
+            }
             ModalOverlay::VaultPicker(state) => {
                 self.handle_vault_hub_key(state, key);
             }
@@ -5191,6 +5456,26 @@ views:
                         format!("Todos/{}", arg)
                     };
                     self.complete_input_action(InputAction::NewTodo, &target);
+                }
+            }
+            "image" | "img" | "embed" => {
+                if arg.is_empty() {
+                    self.open_image_picker();
+                } else if let Some(resolved) = self.vault.resolve_image_target(arg, None) {
+                    let name = resolved
+                        .rsplit_once('/')
+                        .map(|(_, n)| n)
+                        .unwrap_or(&resolved)
+                        .to_string();
+                    let embed = format!("![[{}]]", name);
+                    self.insert_image_embed_into_active_note(&embed, &name);
+                } else {
+                    self.modal = ModalOverlay::ImagePicker {
+                        query: arg.to_string(),
+                        selected: 0,
+                        size: None,
+                        use_markdown_syntax: false,
+                    };
                 }
             }
             "mkdir" | "folder" | "new-folder" => {

@@ -14,7 +14,7 @@ use crate::markdown::{
 };
 use crate::theme::{BorderKind, IconSet, Theme};
 use crate::vault::VaultIndex;
-use crate::vault::preview::{FilePreview, render_image_halfblocks};
+use crate::vault::preview::{FilePreview, render_image_halfblocks_themed};
 
 #[derive(Debug, Clone)]
 pub struct AnnotatedSpan {
@@ -113,7 +113,11 @@ pub fn render_clickable_document(
     selected_link: Option<usize>,
 ) {
     let mut link_counter = 0usize;
-    let annotated = build_annotated_document(
+    let note_folder = app
+        .active_file
+        .as_deref()
+        .and_then(|p| p.rsplit_once('/').map(|(folder, _)| folder));
+    let annotated = build_annotated_document_with_folder(
         doc,
         inner.width.saturating_sub(1) as usize,
         &app.theme,
@@ -123,6 +127,7 @@ pub fn render_clickable_document(
         selected_link,
         &mut link_counter,
         0,
+        note_folder,
     );
 
     let wrapped = wrap_annotated_lines(annotated, inner.width.max(8) as usize);
@@ -269,7 +274,7 @@ pub fn draw_editor_mode(f: &mut Frame, area: Rect, app: &App, ed: &crate::editor
     let border_type = app.config.border_style.to_border_type();
     let dirty_mark = if ed.dirty { " ●" } else { "" };
     let ed_title = format!(
-        " ✎ {} [{}]{}  (Ctrl+S save · Ctrl+T format tables · Ctrl+P split) ",
+        " ✎ {} [{}]{}  (Ctrl+S save · Ctrl+G image · Ctrl+T tables · Ctrl+P split) ",
         ed.rel_path,
         ed.mode.label(),
         dirty_mark
@@ -613,7 +618,7 @@ pub fn render_parsed_document(
 }
 
 /// Build an annotated document carrying click targets on every `[[Wikilink]]`,
-/// `![[Embed]]`, table cell link, YAML frontmatter link, and task checkbox!
+/// `![[Embed]]`, inline image, table cell link, YAML frontmatter link, and task checkbox!
 #[allow(clippy::too_many_arguments)]
 pub fn build_annotated_document(
     doc: &ParsedDocument,
@@ -625,6 +630,33 @@ pub fn build_annotated_document(
     selected_link: Option<usize>,
     link_counter: &mut usize,
     embed_depth: usize,
+) -> Vec<AnnotatedLine> {
+    build_annotated_document_with_folder(
+        doc,
+        width,
+        theme,
+        border_kind,
+        icons,
+        vault,
+        selected_link,
+        link_counter,
+        embed_depth,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_annotated_document_with_folder(
+    doc: &ParsedDocument,
+    width: usize,
+    theme: &Theme,
+    border_kind: BorderKind,
+    icons: &IconSet,
+    vault: &VaultIndex,
+    selected_link: Option<usize>,
+    link_counter: &mut usize,
+    embed_depth: usize,
+    note_folder: Option<&str>,
 ) -> Vec<AnnotatedLine> {
     let mut out: Vec<AnnotatedLine> = Vec::new();
     let safe_w = width.max(24);
@@ -1076,7 +1108,12 @@ pub fn build_annotated_document(
                         } else {
                             let abs = vault.root.join(&rel);
                             if let Some(FilePreview::ImageHalfBlocks { lines, .. }) =
-                                render_image_halfblocks(&abs, (safe_w as u16).min(48), 16)
+                                render_image_halfblocks_themed(
+                                    &abs,
+                                    (safe_w.saturating_sub(4) as u16).min(64),
+                                    20,
+                                    theme.bg_panel,
+                                )
                             {
                                 for img_line in lines {
                                     let mut row = vec![AnnotatedSpan {
@@ -1143,6 +1180,112 @@ pub fn build_annotated_document(
                     Span::styled("╰────────────", Style::default().fg(theme.accent_secondary)),
                     true,
                 ));
+            }
+            DocBlock::ImageBlock {
+                target,
+                caption,
+                size_hint,
+                ..
+            } => {
+                let resolved = vault.resolve_image_target(target, note_folder);
+                let (max_cols, max_rows) = match size_hint {
+                    Some(hint) => hint.resolve_bounds(safe_w),
+                    None => ((safe_w.saturating_sub(2) as u16).clamp(16, 68), 20),
+                };
+
+                if let Some(rel) = resolved {
+                    let abs = vault.root.join(&rel);
+                    if let Some(FilePreview::ImageHalfBlocks {
+                        width_px,
+                        height_px,
+                        lines,
+                    }) = render_image_halfblocks_themed(&abs, max_cols, max_rows, theme.bg_panel)
+                    {
+                        for img_line in lines {
+                            let mut row = vec![AnnotatedSpan {
+                                span: Span::raw(" "),
+                                click: None,
+                            }];
+                            row.extend(img_line.spans.into_iter().map(|s| AnnotatedSpan {
+                                span: s,
+                                click: Some(ClickTarget::OpenFile(rel.clone())),
+                            }));
+                            out.push(AnnotatedLine {
+                                spans: row,
+                                no_wrap: true,
+                            });
+                        }
+                        let cap_label = caption
+                            .as_deref()
+                            .filter(|c| !c.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                rel.rsplit_once('/').map(|(_, n)| n).unwrap_or(&rel)
+                            });
+                        let size_badge = size_hint
+                            .map(|h| format!(" · {}", h.label()))
+                            .unwrap_or_default();
+                        out.push(AnnotatedLine {
+                            spans: vec![
+                                AnnotatedSpan {
+                                    span: Span::styled(
+                                        format!(" {} ", icons.image_file),
+                                        Style::default().fg(theme.h4),
+                                    ),
+                                    click: Some(ClickTarget::OpenFile(rel.clone())),
+                                },
+                                AnnotatedSpan {
+                                    span: Span::styled(
+                                        cap_label.to_string(),
+                                        Style::default()
+                                            .fg(theme.fg_dim)
+                                            .add_modifier(Modifier::ITALIC),
+                                    ),
+                                    click: Some(ClickTarget::OpenFile(rel.clone())),
+                                },
+                                AnnotatedSpan {
+                                    span: Span::styled(
+                                        format!("  ({}×{} px{})", width_px, height_px, size_badge),
+                                        Style::default().fg(theme.fg_muted),
+                                    ),
+                                    click: Some(ClickTarget::OpenFile(rel)),
+                                },
+                            ],
+                            no_wrap: true,
+                        });
+                    } else {
+                        out.push(AnnotatedLine {
+                            spans: vec![AnnotatedSpan {
+                                span: Span::styled(
+                                    format!(
+                                        " {} Image '{}' (unable to decode — click to inspect)",
+                                        icons.image_file, rel
+                                    ),
+                                    Style::default().fg(theme.warning),
+                                ),
+                                click: Some(ClickTarget::OpenFile(rel)),
+                            }],
+                            no_wrap: true,
+                        });
+                    }
+                } else {
+                    let is_remote =
+                        target.starts_with("http://") || target.starts_with("https://");
+                    let msg = if is_remote {
+                        format!(
+                            " {} Remote image: {} (use :fetch to save locally into Attachments/)",
+                            icons.image_file, target
+                        )
+                    } else {
+                        format!(
+                            " {} Missing image '{}' — press [I] or Ctrl+G to embed a vault image",
+                            icons.image_file, target
+                        )
+                    };
+                    out.push(AnnotatedLine::plain(
+                        Span::styled(msg, Style::default().fg(theme.wikilink_missing)),
+                        false,
+                    ));
+                }
             }
         }
     }
@@ -1343,7 +1486,7 @@ pub fn render_box_table_annotated(
 fn render_inline_annotated(
     spans: &[InlineSpan],
     theme: &Theme,
-    _icons: &IconSet,
+    icons: &IconSet,
     vault: &VaultIndex,
     selected_link: Option<usize>,
     link_counter: &mut usize,
@@ -1425,6 +1568,25 @@ fn render_inline_annotated(
                     }),
                 });
             }
+            InlineSpan::Image { alt, target } => {
+                let lbl = if alt.trim().is_empty() {
+                    target.as_str()
+                } else {
+                    alt.as_str()
+                };
+                let resolved = vault.resolve_image_target(target, None);
+                let style = if resolved.is_some() {
+                    Style::default()
+                        .fg(theme.h4)
+                        .add_modifier(Modifier::UNDERLINED)
+                } else {
+                    Style::default().fg(theme.wikilink_missing)
+                };
+                out.push(AnnotatedSpan {
+                    span: Span::styled(format!("{} {}", icons.image_file, lbl), style),
+                    click: resolved.map(ClickTarget::OpenFile),
+                });
+            }
             InlineSpan::ExternalLink { label, .. } => out.push(AnnotatedSpan {
                 span: Span::styled(
                     format!("{}↗", label),
@@ -1458,6 +1620,13 @@ fn clean_cell_text(raw: &str) -> String {
             | InlineSpan::Highlight(t)
             | InlineSpan::Code(t) => s.push_str(&t),
             InlineSpan::WikiLink(wl) => s.push_str(&wl.display_text()),
+            InlineSpan::Image { alt, target } => {
+                if alt.trim().is_empty() {
+                    s.push_str(&target);
+                } else {
+                    s.push_str(&alt);
+                }
+            }
             InlineSpan::ExternalLink { label, .. } => s.push_str(&label),
             InlineSpan::Tag(t) => {
                 s.push('#');

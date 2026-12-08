@@ -722,6 +722,10 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
             app.tab = ActiveTab::Vault;
             app.start_builtin_editor(Some("Welcome to Orbit KB.md".to_string()));
         }
+        "image-picker" | "images" => {
+            app.tab = ActiveTab::Note;
+            app.open_image_picker();
+        }
         _ => app.tab = ActiveTab::Vault,
     }
 
@@ -765,7 +769,7 @@ IN-APP GLOBAL SHORTCUTS
   1..7                  Switch Tabs (1 Vault, 2 Note, 3 Todos, 4 Bases, 5 Mind Map, 6 Settings, 7 Remote)
   V / :vault            Open Orbit Vault Hub (switch, create standalone, link, or import vaults)
   /                     Fuzzy Search (titles, YAML aliases, #tags, headings, .todo tasks, full text)
-  :                     Command Palette (:vault, :todo, :new-vault, :add-vault, :import-vault, :daily, :update, :q)
+  :                     Command Palette (:vault, :todo, :image, :new-vault, :add-vault, :daily, :update, :q)
   t / T / i            Cycle Orbit themes / icon sets (Unicode / Nerd Fonts / ASCII)
   Alt+D                Open or create today's Daily Note
   Alt+Left / Bksp      Navigate backward in [[Wikilink]] history

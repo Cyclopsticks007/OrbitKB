@@ -18,6 +18,9 @@ use crate::app::{
 };
 use crate::markdown::parse_markdown_document;
 use crate::seed::VaultTemplate;
+use crate::vault::preview::{
+    FilePreview, format_human_size, render_image_halfblocks_themed,
+};
 use note_view::render_parsed_document;
 use unicode_width::UnicodeWidthStr;
 
@@ -314,7 +317,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 key_row("V / :vault", "Point Orbit KB to any Obsidian vault or create a starter vault", &app.theme),
                 key_row("Drag / y / Y", "Mouse drag-select text · [y] Copy selection/view · [Y] Copy All as displayed", &app.theme),
                 key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, .todo tasks, and full text", &app.theme),
-                key_row(":", "Command prompt (:vault, :todo, :daily, :update, :install, :fmt, :remote, :q)", &app.theme),
+                key_row(":", "Command prompt (:vault, :todo, :image, :daily, :update, :fmt, :remote, :q)", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),
                 key_row("Alt+D", "Open or create today's Daily Note", &app.theme),
                 key_row("Alt+← / Backspace", "Navigate backward in [[Wikilink]] history", &app.theme),
@@ -322,6 +325,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 section_header("Vault Explorer, Notes & .todo Checklists (Tabs 1, 2 & 3)", &app.theme),
                 key_row("n / O / N", "New Note · New .todo Checklist · New Folder (in 1 Vault)", &app.theme),
                 key_row("e / E", "Edit in right-side pane (Tab 1) or full Note editor (Tab 2) / External $EDITOR", &app.theme),
+                key_row("I / Ctrl+G", "Embed image inline via interactive Image Picker (Obsidian ![[img]] & Markdown)", &app.theme),
                 key_row("F / Ctrl+T", "Smart Table Finder & Formatter — aligns jagged Markdown tables!", &app.theme),
                 key_row("p / b / [ ]", "YAML Frontmatter Property Editor · Backlinks drawer & cycle", &app.theme),
                 key_row("Tab / Enter", "Select & follow [[Wikilinks]] (auto-creates missing notes!)", &app.theme),
@@ -446,6 +450,194 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                             .wrap(Wrap { trim: false }),
                         h_chunks[1],
                     );
+                }
+            }
+        }
+        ModalOverlay::ImagePicker {
+            query,
+            selected,
+            size,
+            use_markdown_syntax,
+        } => {
+            let rect = centered_rect(84, 78, area);
+            f.render_widget(Clear, rect);
+            let icons = app.icons();
+            let imgs = app.filtered_vault_images(query);
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(border_type)
+                .border_style(Style::default().fg(app.theme.accent))
+                .style(Style::default().bg(app.theme.bg_panel))
+                .title(Span::styled(
+                    format!(
+                        " {} Embed Image Inline ({} vault image{}) ",
+                        icons.image_file,
+                        imgs.len(),
+                        if imgs.len() == 1 { "" } else { "s" }
+                    ),
+                    app.theme.title_style(true),
+                ))
+                .title_bottom(Span::styled(
+                    " [↑/↓] Select · [Enter] Embed · [←/→] Size · [Tab] Syntax · [Esc] Cancel ",
+                    Style::default().fg(app.theme.fg_muted),
+                ));
+            let inner = outer.inner(rect);
+            f.render_widget(outer, rect);
+
+            let v_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(2), Constraint::Min(6), Constraint::Length(2)])
+                .split(inner);
+
+            let size_label = size.map(|s| s.label()).unwrap_or("Auto");
+            let syntax_label = if *use_markdown_syntax {
+                "Markdown ![alt](path)"
+            } else {
+                "Obsidian ![[file]]"
+            };
+
+            let filter_bar = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " Filter > ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(query.clone(), Style::default().fg(app.theme.fg)),
+                Span::styled("▌", Style::default().fg(app.theme.accent)),
+                Span::styled("   │ Size [←/→]: ", Style::default().fg(app.theme.fg_muted)),
+                Span::styled(
+                    format!(" {} ", size_label),
+                    Style::default()
+                        .fg(app.theme.bg)
+                        .bg(app.theme.accent_secondary)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  Syntax [Tab]: ", Style::default().fg(app.theme.fg_muted)),
+                Span::styled(
+                    format!(" {} ", syntax_label),
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .bg(app.theme.bg_elevated),
+                ),
+            ]));
+            f.render_widget(filter_bar, v_chunks[0]);
+
+            let h_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+                .split(v_chunks[1]);
+
+            if imgs.is_empty() {
+                let empty = Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  No matching images found in this vault.",
+                        Style::default().fg(app.theme.fg_dim),
+                    )),
+                    Line::from(Span::styled(
+                        "  Add .png/.jpg/.webp/.gif files to Attachments/ or use :fetch <url>.",
+                        Style::default().fg(app.theme.fg_muted),
+                    )),
+                ]);
+                f.render_widget(empty, h_chunks[0]);
+            } else {
+                let items: Vec<ListItem> = imgs
+                    .iter()
+                    .map(|img| {
+                        ListItem::new(vec![
+                            Line::from(vec![
+                                Span::styled(
+                                    format!(" {} ", icons.image_file),
+                                    Style::default().fg(app.theme.h4),
+                                ),
+                                Span::styled(
+                                    img.name.clone(),
+                                    Style::default()
+                                        .fg(app.theme.fg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]),
+                            Line::from(Span::styled(
+                                format!(
+                                    "   {}  ({})",
+                                    img.rel_path,
+                                    format_human_size(img.size_bytes)
+                                ),
+                                Style::default().fg(app.theme.fg_muted),
+                            )),
+                        ])
+                    })
+                    .collect();
+                let mut lstate = ListState::default();
+                lstate.select(Some((*selected).min(imgs.len() - 1)));
+                let list = List::new(items)
+                    .highlight_style(Style::default().bg(app.theme.bg_selection))
+                    .block(
+                        Block::default()
+                            .borders(Borders::RIGHT)
+                            .border_style(Style::default().fg(app.theme.border)),
+                    );
+                f.render_stateful_widget(list, h_chunks[0], &mut lstate);
+
+                // Live Truecolor Half-Block Preview on right!
+                let sel_idx = (*selected).min(imgs.len() - 1);
+                if let Some(img) = imgs.get(sel_idx) {
+                    let prev_area = Rect::new(
+                        h_chunks[1].x + 1,
+                        h_chunks[1].y,
+                        h_chunks[1].width.saturating_sub(2),
+                        h_chunks[1].height,
+                    );
+                    let (req_cols, req_rows) = match size {
+                        Some(hint) => {
+                            let (c, r) = hint.resolve_bounds(prev_area.width as usize);
+                            (c.min(prev_area.width), r.min(prev_area.height.saturating_sub(2)))
+                        }
+                        None => (
+                            prev_area.width.min(64),
+                            prev_area.height.saturating_sub(2).min(20),
+                        ),
+                    };
+                    if let Some(FilePreview::ImageHalfBlocks {
+                        width_px,
+                        height_px,
+                        mut lines,
+                    }) = render_image_halfblocks_themed(
+                        &img.abs_path,
+                        req_cols.max(8),
+                        req_rows.max(4),
+                        app.theme.bg_panel,
+                    ) {
+                        lines.insert(
+                            0,
+                            Line::from(Span::styled(
+                                format!(
+                                    " Live Preview — {} ({}×{} px)",
+                                    img.name, width_px, height_px
+                                ),
+                                Style::default().fg(app.theme.fg_dim),
+                            )),
+                        );
+                        f.render_widget(Paragraph::new(lines), prev_area);
+                    }
+
+                    let snippet = app.format_image_embed(img, *size, *use_markdown_syntax);
+                    let snippet_bar = Paragraph::new(Line::from(vec![
+                        Span::styled(" Will insert: ", Style::default().fg(app.theme.fg_muted)),
+                        Span::styled(
+                            snippet,
+                            Style::default()
+                                .fg(app.theme.success)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]))
+                    .block(
+                        Block::default()
+                            .borders(Borders::TOP)
+                            .border_style(Style::default().fg(app.theme.border)),
+                    );
+                    f.render_widget(snippet_bar, v_chunks[2]);
                 }
             }
         }

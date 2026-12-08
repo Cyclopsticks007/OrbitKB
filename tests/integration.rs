@@ -327,5 +327,66 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
     app.load_file("Todos/Release Checklist.todo", false);
     terminal.draw(|f| ui::draw(f, &app)).unwrap();
 
+    // 9. Test inline image embedding: Image Picker modal (size cycling + syntax toggle + live preview),
+    //    inserting into active note, and rendering both Obsidian `![[img|size]]` & Markdown `![cap](path)` inline!
+    app.tab = ActiveTab::Note;
+    app.load_file("Notes/Second Brain Workflow.md", false);
+    app.open_image_picker();
+    assert!(matches!(
+        app.modal,
+        orbit_kb::app::ModalOverlay::ImagePicker { .. }
+    ));
+    // Cycle size to Small (`Right`) and switch to Markdown syntax (`Tab`), then render modal!
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Right,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    // Press Enter to embed `![orbit-badge|small](Attachments/orbit-badge.png)` inline into note!
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(matches!(app.modal, orbit_kb::app::ModalOverlay::None));
+    let updated_note = fs::read_to_string(tmp.join("Notes/Second Brain Workflow.md")).unwrap();
+    assert!(updated_note.contains("![orbit-badge|small](Attachments/orbit-badge.png)"));
+
+    // Verify rendered note produces clickable OpenFile region on the inline image & caption!
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+    let img_click = app.click_regions.borrow().iter().any(|r| {
+        matches!(
+            &r.target,
+            orbit_kb::app::ClickTarget::OpenFile(p) if p == "Attachments/orbit-badge.png"
+        )
+    });
+    assert!(img_click, "inline Markdown image should register clickable OpenFile region");
+
+    // Also test inserting via editor `Ctrl+G` (Obsidian `![[orbit-badge.png]]` syntax)
+    app.start_builtin_editor(Some("Notes/Second Brain Workflow.md".to_string()));
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('g'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(matches!(
+        app.modal,
+        orbit_kb::app::ModalOverlay::ImagePicker { .. }
+    ));
+    app.handle_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    assert!(
+        app.editor
+            .as_ref()
+            .unwrap()
+            .text()
+            .contains("![[orbit-badge.png]]")
+    );
+    terminal.draw(|f| ui::draw(f, &app)).unwrap();
+
     let _ = fs::remove_dir_all(&tmp);
 }

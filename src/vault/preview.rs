@@ -2,8 +2,11 @@ use image::GenericImageView;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use crate::markdown::tables::{ParsedTable, parse_delimited_table};
 use crate::theme::Theme;
@@ -31,20 +34,98 @@ pub enum FilePreview {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    path: PathBuf,
+    mtime_secs: u64,
+    size_bytes: u64,
+    max_cols: u16,
+    max_rows: u16,
+    bg_rgb: [u8; 3],
+}
+
+#[derive(Debug, Clone)]
+struct CachedImage {
+    width_px: u32,
+    height_px: u32,
+    lines: Vec<Line<'static>>,
+}
+
+fn image_render_cache() -> &'static Mutex<HashMap<ImageCacheKey, CachedImage>> {
+    static CACHE: OnceLock<Mutex<HashMap<ImageCacheKey, CachedImage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn color_to_rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::Black => [0, 0, 0],
+        Color::White => [255, 255, 255],
+        _ => [16, 21, 34],
+    }
+}
+
 /// Render an image file into Ratatui `Line`s using truecolor Unicode half-blocks (`▀`),
 /// matching `sihooleebd/orbit`'s terminal artwork rendering over SSH!
 pub fn render_image_halfblocks(path: &Path, max_cols: u16, max_rows: u16) -> Option<FilePreview> {
+    render_image_halfblocks_themed(
+        path,
+        max_cols.saturating_sub(4).max(8),
+        max_rows.saturating_sub(4).max(4),
+        Color::Rgb(16, 21, 34),
+    )
+}
+
+/// Cached, theme-aware truecolor Unicode half-block (`▀`) image renderer for inline notes & previews.
+pub fn render_image_halfblocks_themed(
+    path: &Path,
+    max_cols: u16,
+    max_rows: u16,
+    bg_color: Color,
+) -> Option<FilePreview> {
+    let target_cols = max_cols.clamp(6, 140);
+    let target_rows = max_rows.clamp(3, 60);
+    let bg_rgb = color_to_rgb(bg_color);
+
+    let meta = fs::metadata(path).ok()?;
+    let size_bytes = meta.len();
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let key = ImageCacheKey {
+        path: path.to_path_buf(),
+        mtime_secs,
+        size_bytes,
+        max_cols: target_cols,
+        max_rows: target_rows,
+        bg_rgb,
+    };
+
+    if let Ok(cache) = image_render_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Some(FilePreview::ImageHalfBlocks {
+                width_px: hit.width_px,
+                height_px: hit.height_px,
+                lines: hit.lines.clone(),
+            });
+        }
+    }
+
     let img = image::open(path).ok()?;
     let (orig_w, orig_h) = img.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return None;
     }
 
-    let target_cols = (max_cols.saturating_sub(4)).clamp(8, 120) as u32;
-    let target_px_h = ((max_rows.saturating_sub(4)).clamp(4, 60) as u32) * 2;
+    let target_px_w = target_cols as u32;
+    let target_px_h = (target_rows as u32) * 2;
 
-    // Preserve aspect ratio
-    let scale_x = target_cols as f64 / orig_w as f64;
+    // Preserve aspect ratio without upscaling small crisp pixel art
+    let scale_x = target_px_w as f64 / orig_w as f64;
     let scale_y = target_px_h as f64 / orig_h as f64;
     let scale = scale_x.min(scale_y).min(1.0);
 
@@ -52,7 +133,7 @@ pub fn render_image_halfblocks(path: &Path, max_cols: u16, max_rows: u16) -> Opt
     let h = ((orig_h as f64 * scale).round() as u32).max(2);
 
     let resized = img
-        .resize_exact(w, h, image::imageops::FilterType::Triangle)
+        .resize_exact(w, h, image::imageops::FilterType::CatmullRom)
         .to_rgba8();
 
     let mut lines = Vec::with_capacity(((h + 1) / 2) as usize);
@@ -64,18 +145,29 @@ pub fn render_image_halfblocks(path: &Path, max_cols: u16, max_rows: u16) -> Opt
             let bot = if y + 1 < h {
                 resized.get_pixel(x, y + 1).0
             } else {
-                [11, 14, 23, 0]
+                [bg_rgb[0], bg_rgb[1], bg_rgb[2], 0]
             };
 
-            let top_c = blend_alpha(top);
-            let bot_c = blend_alpha(bot);
-            spans.push(Span::styled(
-                "▀",
-                Style::default().fg(top_c).bg(bot_c),
-            ));
+            let top_c = blend_alpha(top, bg_rgb);
+            let bot_c = blend_alpha(bot, bg_rgb);
+            spans.push(Span::styled("▀", Style::default().fg(top_c).bg(bot_c)));
         }
         lines.push(Line::from(spans));
         y += 2;
+    }
+
+    if let Ok(mut cache) = image_render_cache().lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(
+            key,
+            CachedImage {
+                width_px: orig_w,
+                height_px: orig_h,
+                lines: lines.clone(),
+            },
+        );
     }
 
     Some(FilePreview::ImageHalfBlocks {
@@ -85,9 +177,9 @@ pub fn render_image_halfblocks(path: &Path, max_cols: u16, max_rows: u16) -> Opt
     })
 }
 
-fn blend_alpha(rgba: [u8; 4]) -> Color {
+fn blend_alpha(rgba: [u8; 4], bg_rgb: [u8; 3]) -> Color {
     let a = rgba[3] as u16;
-    let bg = [16u16, 21, 34];
+    let bg = [bg_rgb[0] as u16, bg_rgb[1] as u16, bg_rgb[2] as u16];
     let r = ((rgba[0] as u16 * a + bg[0] * (255 - a)) / 255) as u8;
     let g = ((rgba[1] as u16 * a + bg[1] * (255 - a)) / 255) as u8;
     let b = ((rgba[2] as u16 * a + bg[2] * (255 - a)) / 255) as u8;
