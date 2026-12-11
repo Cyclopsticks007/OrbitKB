@@ -70,7 +70,7 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 - Cycle between **Table**, **Cards**, **Kanban Board**, and **Grouped List** layouts with `v`.
 
 ### Rich Markdown Reader, Built-in Split Editor & Smart Table Engine (`2 Note`)
-- **Built-in TUI Editor (`e`)**: Supports Vim modal keys (`Normal` / `Insert`, `dd`, `yy`, `p`, undo/redo) or standard editing, toggleable **live side-by-side Split Preview (`Ctrl+P`)**, **interactive Inline Image Picker (`Ctrl+G` / `I` / `:image`)**, and live **`[[` / `![[` autocomplete popup**. Or jump directly into your external `$EDITOR` (`E` / `:e!`).
+- **Built-in TUI Editor (`e`)**: Opens ready to type. Optional Vim modal keys (`Esc` → `Normal` for `dd`, `yy`, `p`, undo/redo; `i` to type again — turn them off in `6 Settings`) or standard editing, toggleable **live side-by-side Split Preview (`Ctrl+P`)**, **interactive Inline Image Picker (`Ctrl+G` / `I` / `:image`)**, and live **`[[` / `![[` autocomplete popup**. Or jump directly into your external `$EDITOR` (`E` / `:e!`).
 - **Inline Note Images**: Renders both Obsidian `![[image.png|size]]` (with `small`/`medium`/`large`/`full` or pixel widths like `|400`) and standard Markdown `![caption](path/to/image.png)` inline using cached, theme-aware truecolor Unicode half-blocks (`▀`) with clickable captions.
 - **Smart Table Finder & Formatter (`F` / `Ctrl+T` / `orbit-kb format-tables`)**: Detects standard pipe tables, jagged/missing-outer-pipe tables, headerless pipe blocks, TSVs, and CSVs; preserves `[[Target|Alias]]` wikilinks inside cells without breaking columns; renders crisp Unicode box tables in reader mode.
 - **YAML Frontmatter & Backlinks**: Collapsible Properties Card with `#tag` pills and interactive YAML Property Editor (`p`), plus incoming **Backlinks** drawer (`b`) and vault-wide automatic `[[Wikilink]]` refactoring when renaming notes (`r`).
@@ -196,7 +196,7 @@ You can also check or update manually anytime:
 | `orbit check` | Quick check if a newer version is available on GitHub |
 | `orbit install` | Install `orbit` into `PATH` & create macOS `Orbit KB.app` / Linux `.desktop` launcher |
 | `orbit uninstall` | Remove binary & launcher cleanly (never touches your vaults) |
-| `orbit doctor` | Run a 1-second check of binary, `PATH`, app launcher, vault, and update source |
+| `orbit doctor [vault]` | Check binary, `PATH`, app launcher and update source, then test that every file in the vault opens, takes typing and can be saved — with the reason and fix for any that can't (exit code 1 if so) |
 | `orbit remote` | Launch with the optional SSH & HTTP Remote Transfer hub enabled |
 
 ---
@@ -212,6 +212,7 @@ You can also check or update manually anytime:
 | `V` | Open Vault Picker / switch vaults live |
 | `/` | Fuzzy Finder across titles, YAML `aliases`, `#tags`, `.todo` tasks, headings & full text with live preview |
 | `:` | Command Prompt (`:vault`, `:new`, `:todo`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q!` discard edits, `:q`) |
+| `:doctor` | **Editing check**: opens and types into every text file with the real editor (nothing is saved) and lists any file that can't be opened or saved — read-only, locked in Finder, blocked by macOS privacy settings, cloud-only — with the fix. `c` copies the report. Orbit KB also warns at start-up and when you press `e` on such a file |
 | `t` / `T` | Cycle built-in Orbit themes forward / backward |
 | `i` | Cycle icon sets (`Unicode` → `Nerd Fonts` → `ASCII`) |
 | `Alt+D` | Open or create today's Daily Note |

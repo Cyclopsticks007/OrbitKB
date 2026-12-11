@@ -40,7 +40,10 @@ pub struct TextEditor {
 }
 
 impl TextEditor {
-    pub fn new(rel_path: String, content: &str, vim_mode: bool) -> Self {
+    /// Opens ready to type (INSERT), whatever the Vim-keys setting: with Vim keys on, Esc
+    /// switches to NORMAL for commands. Opening in NORMAL made [e] look broken — letters ran
+    /// as commands (`x`, `dd` even deleted text) and Enter did nothing.
+    pub fn new(rel_path: String, content: &str) -> Self {
         let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         if lines.is_empty() {
             lines.push(String::new());
@@ -51,11 +54,7 @@ impl TextEditor {
             cursor_row: 0,
             cursor_col: 0,
             scroll_row: 0,
-            mode: if vim_mode {
-                EditorMode::Normal
-            } else {
-                EditorMode::Insert
-            },
+            mode: EditorMode::Insert,
             dirty: false,
             split_preview: true,
             yank_buffer: None,

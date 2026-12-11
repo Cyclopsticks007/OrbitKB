@@ -1,3 +1,4 @@
+pub mod editability;
 pub mod preview;
 
 use anyhow::{Context, Result, anyhow};
@@ -998,6 +999,14 @@ pub fn looks_like_text_file(path: &Path) -> bool {
 
 /// Human-readable explanation of an I/O error, with a hint for permission problems.
 pub fn describe_io_error(err: &std::io::Error) -> String {
+    // EPERM ("Operation not permitted") on macOS: a locked file, or the system's privacy
+    // protection blocking the terminal from Documents / Desktop / iCloud Drive / network volumes.
+    if cfg!(target_os = "macos") && err.raw_os_error() == Some(1) {
+        return format!(
+            "{} — the file is locked (Finder › Get Info › Locked) or macOS is blocking your terminal app from this folder (System Settings › Privacy & Security › Files and Folders / Full Disk Access).",
+            err
+        );
+    }
     match err.kind() {
         std::io::ErrorKind::PermissionDenied => format!(
             "{} — the file or its folder is read-only, locked, or owned by another user. Make it writable and try again.",

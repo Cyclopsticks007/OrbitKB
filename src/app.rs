@@ -42,6 +42,9 @@ use crate::vault::{
 };
 use crate::yaml::{YamlValue, extract_frontmatter, replace_frontmatter};
 
+/// Shown whenever the editor is in Vim NORMAL mode and a key would otherwise do nothing.
+const NORMAL_MODE_HINT: &str = "press i to type · Esc saves & closes · Vim keys can be turned off in 6 Settings";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Vault,
@@ -93,6 +96,12 @@ impl ActiveTab {
 pub enum ModalOverlay {
     None,
     Help,
+    /// A scrollable report (`:doctor`): each line with the severity that colours it.
+    Report {
+        title: String,
+        lines: Vec<(crate::vault::editability::Severity, String)>,
+        scroll: usize,
+    },
     FuzzySearch {
         query: String,
         selected: usize,
@@ -797,6 +806,7 @@ impl App {
         app.refresh_bases_state();
         app.refresh_canvas_state();
         app.refresh_mindmap_and_graph();
+        app.warn_unsavable_files();
         app
     }
 
@@ -1953,6 +1963,7 @@ impl App {
         self.refresh_mindmap_and_graph();
         self.tab = ActiveTab::Vault;
         self.status_msg = format!("◎ Opened vault: {}", self.vault.root.display());
+        self.warn_unsavable_files();
     }
 
     /// Persist all user settings globally (`~/.config/orbit-kb/config.toml`) and to the active vault.
@@ -2264,12 +2275,14 @@ impl App {
                 return;
             }
         };
-        let read_only = std::fs::metadata(&vf.abs_path)
-            .map(|m| m.permissions().readonly())
-            .unwrap_or(false);
+        // Locked, read-only, permission-blocked… — say so now, not when Ctrl+S fails.
+        let access = crate::vault::editability::check_access(&self.vault, &vf);
+        let access_problem = access
+            .into_iter()
+            .find(|i| i.severity >= crate::vault::editability::Severity::Warning);
 
         self.active_file = Some(rel.clone());
-        let mut ed = TextEditor::new(rel.clone(), &raw, self.config.vim_mode);
+        let mut ed = TextEditor::new(rel.clone(), &raw);
         // When editing from 1 Vault, keep Explorer on the left and open Editor in the right pane!
         if self.tab == ActiveTab::Vault {
             ed.split_preview = false;
@@ -2277,10 +2290,17 @@ impl App {
             self.tab = ActiveTab::Note;
         }
         self.editor = Some(ed);
-        self.status_msg = if read_only {
+        let esc_hint = if self.config.vim_mode {
+            "Esc → NORMAL (Vim keys)"
+        } else {
+            "Esc saves & closes"
+        };
+        self.status_msg = if let Some(issue) = access_problem {
             format!(
-                "⚠ '{}' is read-only — you can edit, but saving will fail until the file is made writable.",
-                rel
+                "{} '{}': {} · :doctor lists every file with a problem",
+                issue.severity.icon(),
+                rel,
+                issue.message
             )
         } else if encoding != TextEncoding::Utf8 {
             format!(
@@ -2290,8 +2310,8 @@ impl App {
             )
         } else {
             format!(
-                "Editing {} — Ctrl+S save · Ctrl+T format tables · Ctrl+P split · Esc return to Explorer",
-                rel
+                "Editing {} — just type · Ctrl+S save · {} · Ctrl+P split · Ctrl+T format tables",
+                rel, esc_hint
             )
         };
     }
@@ -3559,6 +3579,7 @@ impl App {
                     if self.config.vim_mode {
                         ed.mode = EditorMode::Normal;
                         ed.cursor_col = ed.cursor_col.saturating_sub(1);
+                        self.status_msg = format!("NORMAL mode — {NORMAL_MODE_HINT}");
                     } else {
                         self.close_editor();
                     }
@@ -3646,6 +3667,15 @@ impl App {
                             input: String::new(),
                         };
                     }
+                    KeyCode::Enter => {
+                        ed.move_down(1);
+                        self.status_msg =
+                            format!("You're in NORMAL mode (Vim keys) — {NORMAL_MODE_HINT}");
+                    }
+                    KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Tab | KeyCode::Delete => {
+                        self.status_msg =
+                            format!("You're in NORMAL mode (Vim keys) — {NORMAL_MODE_HINT}");
+                    }
                     _ => {}
                 }
             }
@@ -3663,6 +3693,128 @@ impl App {
             return;
         }
         self.editor = None;
+    }
+
+    /// The built-in editing test: every text file in the vault is checked for anything that
+    /// would stop it from opening or saving, then opened in the real editor with the current
+    /// settings and typed into (a character and Enter) to prove keystrokes reach the text.
+    /// Nothing is saved; the screen is left exactly as it was.
+    pub fn check_editing(&mut self) -> crate::vault::editability::VaultCheck {
+        use crate::vault::editability::{self, Issue, Severity};
+        let mut report = editability::check_vault(&self.vault);
+
+        let saved_tab = self.tab;
+        let saved_file = self.active_file.clone();
+        let saved_editor = self.editor.take();
+        let saved_status = std::mem::take(&mut self.status_msg);
+        let saved_modal = std::mem::replace(&mut self.modal, ModalOverlay::None);
+        let saved_selection = self.selection.take();
+
+        let files: Vec<(String, std::path::PathBuf)> = self
+            .vault
+            .files
+            .iter()
+            .filter(|f| editability::opens_as_text(f))
+            .map(|f| (f.rel_path.clone(), f.abs_path.clone()))
+            .collect();
+        for (rel, abs) in files {
+            // Already known not to open, or a cloud-only file a read would download.
+            if report.unopenable.contains(&rel) || editability::is_cloud_only(&abs) {
+                continue;
+            }
+            self.editor = None;
+            self.modal = ModalOverlay::None;
+            self.tab = ActiveTab::Note;
+            self.start_builtin_editor(Some(rel.clone()));
+            let problem = match self.editor.as_ref().map(|e| e.lines.len()) {
+                None => Some(format!(
+                    "The editor won't open it: {}",
+                    self.status_msg
+                )),
+                Some(before) => {
+                    self.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE));
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    match &self.editor {
+                        Some(ed)
+                            if ed.dirty
+                                && ed.lines.len() == before + 1
+                                && ed.lines.first().is_some_and(|l| l == "Z") =>
+                        {
+                            None
+                        }
+                        Some(ed) => Some(format!(
+                            "Typing doesn't reach the text — the editor ignored a letter and Enter in {} mode.",
+                            ed.mode.label()
+                        )),
+                        None => Some("The editor closed while typing.".to_string()),
+                    }
+                }
+            };
+            if let Some(message) = problem {
+                report.add(&rel, Issue::new(Severity::Error, message));
+            }
+        }
+
+        self.editor = saved_editor;
+        self.tab = saved_tab;
+        self.active_file = saved_file;
+        self.status_msg = saved_status;
+        self.modal = saved_modal;
+        self.selection = saved_selection;
+        report.sort();
+        report
+    }
+
+    /// `:doctor` — run the editing test and show the report.
+    pub fn open_edit_check(&mut self) {
+        let report = self.check_editing();
+        let mut lines = report.report_lines();
+        lines.push((crate::vault::editability::Severity::Info, String::new()));
+        lines.push((
+            crate::vault::editability::Severity::Info,
+            format!(
+                "Editor: opens ready to type · Vim keys {} · vault {}",
+                if self.config.vim_mode {
+                    "on (Esc → NORMAL, i to type again)"
+                } else {
+                    "off"
+                },
+                self.vault.root.display()
+            ),
+        ));
+        self.status_msg = report.summary();
+        self.modal = ModalOverlay::Report {
+            title: " Editing check — j/k scroll · c copy report · Esc close ".to_string(),
+            lines,
+            scroll: 0,
+        };
+    }
+
+    /// Cheap start-up warning: files whose saves would fail (read-only, locked, blocked).
+    pub fn warn_unsavable_files(&mut self) {
+        use crate::vault::editability::{Severity, check_access, opens_as_text};
+        let blocked: Vec<&str> = self
+            .vault
+            .files
+            .iter()
+            .filter(|f| opens_as_text(f))
+            .filter(|f| {
+                check_access(&self.vault, f)
+                    .iter()
+                    .any(|i| i.severity == Severity::Error)
+            })
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        if let Some(first) = blocked.first() {
+            self.status_msg = if blocked.len() == 1 {
+                format!("⚠ '{first}' can't be saved — type :doctor to see why")
+            } else {
+                format!(
+                    "⚠ {} files can't be saved (e.g. '{first}') — type :doctor to see why",
+                    blocked.len()
+                )
+            };
+        }
     }
 
     pub fn open_image_picker(&mut self) {
@@ -4799,6 +4951,35 @@ impl App {
                 if !matches!(key.code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter) {
                     self.modal = ModalOverlay::Help;
                 }
+            }
+            ModalOverlay::Report {
+                title,
+                lines,
+                mut scroll,
+            } => {
+                let last = lines.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => return,
+                    KeyCode::Char('j') | KeyCode::Down => scroll = (scroll + 1).min(last),
+                    KeyCode::Char('k') | KeyCode::Up => scroll = scroll.saturating_sub(1),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll = (scroll + 15).min(last),
+                    KeyCode::PageUp => scroll = scroll.saturating_sub(15),
+                    KeyCode::Char('g') | KeyCode::Home => scroll = 0,
+                    KeyCode::Char('G') | KeyCode::End => scroll = last,
+                    KeyCode::Char('c') | KeyCode::Char('y') => {
+                        let text: String = lines
+                            .iter()
+                            .map(|(_, l)| format!("{l}\n"))
+                            .collect();
+                        self.perform_clipboard_copy(&text, "editing check report");
+                    }
+                    _ => {}
+                }
+                self.modal = ModalOverlay::Report {
+                    title,
+                    lines,
+                    scroll,
+                };
             }
             ModalOverlay::SharePopup {
                 entry,
@@ -6151,6 +6332,10 @@ views:
             .unwrap_or((cmd, ""));
 
         match verb {
+            "doctor" | "editcheck" | "checkedit" => {
+                self.open_edit_check();
+                return;
+            }
             "q" | "quit" => self.should_quit = true,
             "q!" => {
                 // Close the editor without saving (or quit when no editor is open).

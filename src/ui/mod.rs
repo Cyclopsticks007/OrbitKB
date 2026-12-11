@@ -318,6 +318,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 key_row("Drag / y / Y", "Mouse drag-select text · [y] Copy selection/view · [Y] Copy All as displayed", &app.theme),
                 key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, .todo tasks, and full text", &app.theme),
                 key_row(":", "Command prompt (:vault, :todo, :image, :daily, :update, :fmt, :remote, :w, :q!, :q)", &app.theme),
+                key_row(":doctor", "Editing check: every file that can't be opened, typed in or saved — and why", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),
                 key_row("Alt+D", "Open or create today's Daily Note", &app.theme),
                 key_row("Alt+← / Backspace", "Navigate backward in [[Wikilink]] history", &app.theme),
@@ -356,6 +357,43 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                         .border_style(Style::default().fg(app.theme.accent))
                         .style(Style::default().bg(app.theme.bg_elevated))
                         .title(" Help — Press Esc or ? to close "),
+                );
+            f.render_widget(p, rect);
+        }
+        ModalOverlay::Report {
+            title,
+            lines,
+            scroll,
+        } => {
+            use crate::vault::editability::Severity;
+            let rect = centered_rect(84, 80, area);
+            f.render_widget(Clear, rect);
+            let width = rect.width.saturating_sub(4).max(20) as usize;
+            let mut body: Vec<Line> = Vec::new();
+            for (i, (sev, text)) in lines.iter().enumerate() {
+                let color = match sev {
+                    Severity::Error => app.theme.error,
+                    Severity::Warning => app.theme.warning,
+                    Severity::Info if i == 0 => app.theme.success,
+                    Severity::Info => app.theme.fg_dim,
+                };
+                let mut style = Style::default().fg(color);
+                if i == 0 || !text.starts_with(' ') {
+                    style = style.add_modifier(Modifier::BOLD);
+                }
+                for row in wrap_hanging(text, width) {
+                    body.push(Line::from(Span::styled(format!(" {row}"), style)));
+                }
+            }
+            let p = Paragraph::new(body)
+                .scroll((*scroll as u16, 0))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(border_type)
+                        .border_style(Style::default().fg(app.theme.accent))
+                        .style(Style::default().bg(app.theme.bg_elevated))
+                        .title(title.as_str()),
                 );
             f.render_widget(p, rect);
         }
@@ -979,6 +1017,45 @@ fn key_row(keys: &str, desc: &str, theme: &crate::theme::Theme) -> Line<'static>
         ),
         Span::styled(desc.to_string(), Style::default().fg(theme.fg)),
     ])
+}
+
+/// Word-wrap `text` to `width` columns; continuation rows line up under the text that follows
+/// the leading indent and icon ("    ✗ message…").
+fn wrap_hanging(text: &str, width: usize) -> Vec<String> {
+    if text.trim().is_empty() {
+        return vec![String::new()];
+    }
+    let lead = text.len() - text.trim_start().len();
+    let rest = &text[lead..];
+    // Hang under the word after a one-character icon such as ✗ ⚠ ℹ ✓.
+    let icon = rest
+        .split_once(' ')
+        .filter(|(first, _)| first.chars().count() == 1)
+        .map(|(first, _)| UnicodeWidthStr::width(first) + 1)
+        .unwrap_or(0);
+    let hang = " ".repeat((lead + icon).min(width / 2));
+    let mut rows: Vec<String> = Vec::new();
+    let mut cur = text[..lead].to_string();
+    let mut cur_w = lead;
+    let mut fresh = true;
+    for word in rest.split(' ') {
+        let w = UnicodeWidthStr::width(word);
+        if !fresh && cur_w + 1 + w > width {
+            rows.push(std::mem::take(&mut cur));
+            cur.push_str(&hang);
+            cur_w = hang.len();
+            fresh = true;
+        }
+        if !fresh {
+            cur.push(' ');
+            cur_w += 1;
+        }
+        cur.push_str(word);
+        cur_w += w;
+        fresh = false;
+    }
+    rows.push(cur);
+    rows
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

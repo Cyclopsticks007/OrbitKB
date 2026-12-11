@@ -74,8 +74,12 @@ enum Commands {
     },
     /// Remove installed `orbit-kb` binary, `orbit` alias, and app launcher (never touches your vaults)
     Uninstall,
-    /// Check installation, PATH, Spotlight launcher, active vault, and update source
-    Doctor,
+    /// Check installation, PATH, Spotlight launcher and update source, then test that every
+    /// file in the vault can be opened, typed in and saved (exit code 1 if any can't)
+    Doctor {
+        /// Vault folder to check (defaults to your default vault)
+        path: Option<PathBuf>,
+    },
     /// Open a specific vault folder (same as `orbit <VAULT_PATH>`)
     Open {
         /// Path to your Obsidian / Markdown vault folder
@@ -233,8 +237,11 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Some(Commands::Doctor) => {
+        Some(Commands::Doctor { path }) => {
             print_doctor_report();
+            if print_editing_check(path)? {
+                std::process::exit(1);
+            }
             return Ok(());
         }
         Some(Commands::Open { path }) => {
@@ -672,6 +679,50 @@ fn launch_external_editor(path: &Path, line: usize) {
     let _ = cmd.arg(path).status();
 }
 
+/// `orbit-kb doctor`: the in-app `:doctor` editing check, printed. Returns true when a file
+/// can't be opened, typed in or saved.
+fn print_editing_check(explicit: Option<PathBuf>) -> Result<bool> {
+    use orbit_kb::vault::editability::Severity;
+    let root = match explicit {
+        Some(p) => {
+            let p = expand_tilde(&p.to_string_lossy());
+            if !p.is_dir() {
+                println!("✗ Editing check: '{}' isn't a folder.", p.display());
+                return Ok(true);
+            }
+            p
+        }
+        None => match resolve_vault_with_first_run(None)? {
+            (p, false) => p,
+            (_, true) => {
+                println!("Editing check: no default vault yet — run `orbit-kb doctor <vault folder>`.");
+                return Ok(false);
+            }
+        },
+    };
+    let vault = VaultIndex::scan(&root)?;
+    let config = AppConfig::load(&root);
+    let vim = config.vim_mode;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let reg = TransferRegistry::new(vault.root.clone(), config.attachments_folder.clone(), tx);
+    let mut app = App::new(vault, config, reg, rx);
+    let report = app.check_editing();
+
+    println!();
+    println!("◎ Editing check — {}", root.display());
+    println!("────────────────────────────────────────────────────────");
+    for (_, line) in report.report_lines() {
+        println!("  {line}");
+    }
+    println!();
+    println!(
+        "  Editor opens ready to type · Vim keys {} · nothing was changed by this check",
+        if vim { "on (Esc → NORMAL, i to type)" } else { "off" }
+    );
+    println!("────────────────────────────────────────────────────────");
+    Ok(report.count(Severity::Error) > 0)
+}
+
 fn run_headless_snapshot(
     path: &Path,
     tab_name: &str,
@@ -690,6 +741,10 @@ fn run_headless_snapshot(
 
     match tab_name.to_ascii_lowercase().as_str() {
         "note" => app.tab = ActiveTab::Note,
+        "doctor" => {
+            app.tab = ActiveTab::Note;
+            app.execute_colon_command("doctor");
+        }
         "todos" | "todo" => {
             app.refresh_todos_state();
             app.tab = ActiveTab::Todos;
