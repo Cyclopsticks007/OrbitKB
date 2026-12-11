@@ -624,6 +624,7 @@ async fn run_tui(app: &mut App) -> Result<()> {
         }
 
         terminal.draw(|f| ui::draw(f, app))?;
+        app.after_draw();
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
@@ -731,6 +732,9 @@ fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -
 
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend)?;
+    terminal.draw(|f| ui::draw(f, &app))?;
+    // Let size-aware views (mind map auto-fit) settle, then capture the final frame.
+    app.after_draw();
     terminal.draw(|f| ui::draw(f, &app))?;
 
     let buf = terminal.backend().buffer();

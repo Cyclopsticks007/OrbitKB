@@ -9,10 +9,10 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use std::collections::HashMap;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, ClickTarget};
-use crate::mindmap::MindMapSubMode;
+use crate::app::{App, ClickTarget, MindViewport};
+use crate::mindmap::{MindMapSubMode, MindStyle};
 use crate::mindmap::canvas::CanvasNode;
-use crate::mindmap::tree::{MindNodeKind, MindSide, breadcrumb_for_node};
+use crate::mindmap::tree::{MindNodeKind, MindSide, PositionedMindNode, breadcrumb_for_node};
 use crate::theme::Theme;
 
 // Bitmask flags for seamless box-drawing connectors
@@ -178,7 +178,7 @@ pub fn draw_mindmap_tab(f: &mut Frame, area: Rect, app: &App) {
 
     let hint = match app.mind_mode {
         MindMapSubMode::HeadingTree => {
-            "│ [m] mode · [L] radial/tree · [c] compact · [d] bullets · Space fold · [e] fold all · Enter jump"
+            "│ [m] mode · [a] add · [r] rename · [x] tick · [z] focus · [o] dive · [c] style · [L] layout · [d] bullets · [p] panel · Space fold"
         }
         MindMapSubMode::KnowledgeGraph => {
             "│ [m] mode · [g] local/global · [L] force/radial · [#] tags · [O] orphans · [f] filter · [o] open"
@@ -206,21 +206,58 @@ pub fn draw_mindmap_tab(f: &mut Frame, area: Rect, app: &App) {
 }
 
 // ============================================================================
-// 1. HEADING MIND MAP (Bidirectional Radial + Tree + Bitmask Connectors)
+// 1. HEADING MIND MAP — Organic / Cards styles, inspector, minimap
 // ============================================================================
+
+/// Box-drawing glyph for a connector mask in the heavy (main trunk) weight.
+fn heavy_mask_to_char(mask: u8) -> char {
+    match mask {
+        m if m == CONN_UP | CONN_DOWN => '┃',
+        m if m == CONN_LEFT | CONN_RIGHT => '━',
+        m if m == CONN_DOWN | CONN_RIGHT => '┏',
+        m if m == CONN_DOWN | CONN_LEFT => '┓',
+        m if m == CONN_UP | CONN_RIGHT => '┗',
+        m if m == CONN_UP | CONN_LEFT => '┛',
+        m if m == CONN_UP | CONN_DOWN | CONN_RIGHT => '┣',
+        m if m == CONN_UP | CONN_DOWN | CONN_LEFT => '┫',
+        m if m == CONN_LEFT | CONN_RIGHT | CONN_DOWN => '┳',
+        m if m == CONN_LEFT | CONN_RIGHT | CONN_UP => '┻',
+        m if m == CONN_UP | CONN_DOWN | CONN_LEFT | CONN_RIGHT => '╋',
+        m if m == CONN_UP || m == CONN_DOWN => '┃',
+        _ => '━',
+    }
+}
+
+fn mind_node_color(app: &App, node: &PositionedMindNode) -> Color {
+    match node.kind {
+        MindNodeKind::Root => app.theme.accent,
+        MindNodeKind::Task(true) => app.theme.success,
+        MindNodeKind::Task(false) => app.theme.warning,
+        _ => branch_color(&app.theme, node.branch_idx),
+    }
+}
 
 fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
     let border_type = app.config.border_style.to_border_type();
     let title = app.active_file.as_deref().unwrap_or("Mind Map");
-    let crumb = breadcrumb_for_node(&app.mind_nodes, app.mind_selected_idx).join(" › ");
-    let density_lbl = if app.mind_compact { "Compact" } else { "Boxed" };
+    let mut crumb_parts = app.mind_focus_trail.clone();
+    crumb_parts.extend(breadcrumb_for_node(&app.mind_nodes, app.mind_selected_idx));
+    let crumb = crumb_parts.join(" › ");
+    let ideas = app.mind_nodes.len().saturating_sub(1)
+        + app.mind_nodes.iter().map(|n| n.hidden_descendants).sum::<usize>();
 
     let header_title = format!(
-        " ❖ {} · {} · {} ({} nodes) ",
+        " ❖ {} · {} · {}{} ({} idea{}) ",
         title,
-        app.mind_layout.label(),
-        density_lbl,
-        app.mind_nodes.len()
+        if app.mind_layout == crate::mindmap::MindMapLayout::Auto {
+            format!("Auto ({})", app.mind_effective_layout.label())
+        } else {
+            app.mind_layout.label().to_string()
+        },
+        app.mind_style.label(),
+        if app.mind_focus.is_empty() { "" } else { " · ◎ Focus" },
+        ideas,
+        if ideas == 1 { "" } else { "s" }
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -236,51 +273,70 @@ fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
     app.register_copy_pane(inner, true);
     f.render_widget(block, area);
 
-    if app.mind_nodes.is_empty() || inner.width < 10 || inner.height < 4 {
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+    if app.mind_nodes.is_empty() {
+        let msg = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "Open a Markdown note to see it as a mind map.",
+                Style::default().fg(app.theme.fg_dim),
+            )),
+        ])
+        .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(msg, inner);
         return;
     }
 
-    // Compute total virtual canvas extent
-    let max_vx = app
-        .mind_nodes
-        .iter()
-        .map(|n| n.x + n.width as i32)
-        .max()
-        .unwrap_or(0)
-        + 2;
-    let max_vy = app
-        .mind_nodes
-        .iter()
-        .map(|n| n.y + n.height as i32)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let insp_w = 34u16.min(inner.width / 3);
+    let show_inspector = app.mind_inspector && inner.width >= 100;
+    let (map_area, insp_area) = if show_inspector {
+        (
+            Rect::new(inner.x, inner.y, inner.width - insp_w, inner.height),
+            Some(Rect::new(inner.x + inner.width - insp_w, inner.y, insp_w, inner.height)),
+        )
+    } else {
+        (inner, None)
+    };
 
-    // Smoothly center viewport around selected node (or center whole tree if it fits!)
+    draw_mind_canvas(f, map_area, app, insp_area.is_some());
+    if let Some(r) = insp_area {
+        draw_mind_inspector(f, r, app);
+    }
+}
+
+fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool) {
+    let organic = app.mind_style == MindStyle::Organic;
+    let max_vx = app.mind_nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
+    let max_vy = app.mind_nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
+
+    // Center the whole map when it fits, otherwise keep the selected node in view.
     let sel = app
         .mind_nodes
         .get(app.mind_selected_idx)
         .unwrap_or(&app.mind_nodes[0]);
     let view_w = inner.width as i32;
     let view_h = inner.height as i32;
-
     let base_scroll_x = if max_vx <= view_w {
-        // Center horizontally in viewport!
         -((view_w - max_vx) / 2)
     } else {
         let sel_center_x = sel.x + sel.width as i32 / 2;
         (sel_center_x - view_w / 2).clamp(0, (max_vx - view_w).max(0))
     };
-
     let base_scroll_y = if max_vy <= view_h {
         -((view_h - max_vy) / 2)
     } else {
-        let sel_center_y = sel.y + sel.height as i32 / 2;
-        (sel_center_y - view_h / 2).clamp(0, (max_vy - view_h).max(0))
+        (sel.anchor_y() - view_h / 2).clamp(0, (max_vy - view_h).max(0))
     };
-
     let scroll_x = base_scroll_x + app.mind_pan.0;
     let scroll_y = base_scroll_y + app.mind_pan.1;
+    app.mind_viewport.set(MindViewport {
+        width: inner.width,
+        height: inner.height,
+        scroll: (scroll_x, scroll_y),
+        extent: (max_vx, max_vy),
+    });
 
     let id_map: HashMap<usize, usize> = app
         .mind_nodes
@@ -289,267 +345,481 @@ fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
         .map(|(idx, n)| (n.id, idx))
         .collect();
 
-    // 1. Build flawless bitmask connectors for all visible parent→child edges
-    let mut grid = ConnectorGrid::new();
-    let mut arrowheads: Vec<(i32, i32, char, Color)> = Vec::new();
-
+    // 1. Connectors: heavy trunks from the center, light rounded twigs further out.
+    let mut light = ConnectorGrid::new();
+    let mut heavy = ConnectorGrid::new();
     for node in &app.mind_nodes {
-        let Some(pid) = node.parent_id else {
-            continue;
-        };
-        let Some(&p_idx) = id_map.get(&pid) else {
+        let Some(&p_idx) = node.parent_id.and_then(|pid| id_map.get(&pid)) else {
             continue;
         };
         let parent = &app.mind_nodes[p_idx];
         let col = branch_color(&app.theme, node.branch_idx);
-
-        let parent_cy = parent.y + (parent.height as i32) / 2;
-        let child_cy = node.y + (node.height as i32) / 2;
-
-        match node.side {
-            MindSide::Left => {
-                // Parent left edge -> leftward to child right edge
-                let start_x = parent.x - 1;
-                let end_x = node.x + node.width as i32;
-                let mid_x = (start_x + end_x) / 2;
-                grid.add_h_seg(start_x, mid_x, parent_cy, col);
-                grid.add_v_seg(mid_x, parent_cy, child_cy, col);
-                grid.add_h_seg(mid_x, end_x, child_cy, col);
-                // Ensure horizontal arm reaches seamlessly into parent & child
-                grid.or_bits(start_x, parent_cy, CONN_RIGHT, col);
-                arrowheads.push((end_x, child_cy, '◀', col));
-            }
-            MindSide::Right | MindSide::Center => {
-                // Parent right edge -> rightward to child left edge
-                let start_x = parent.x + parent.width as i32;
-                let end_x = node.x - 1;
-                let mid_x = (start_x + end_x) / 2;
-                grid.add_h_seg(start_x, mid_x, parent_cy, col);
-                grid.add_v_seg(mid_x, parent_cy, child_cy, col);
-                grid.add_h_seg(mid_x, end_x, child_cy, col);
-                grid.or_bits(start_x, parent_cy, CONN_LEFT, col);
-                arrowheads.push((end_x, child_cy, '▶', col));
-            }
-        }
+        let grid = if organic && node.depth == 1 { &mut heavy } else { &mut light };
+        let (py, cy) = (parent.anchor_y(), node.anchor_y());
+        let (start_x, end_x, stub) = match node.side {
+            MindSide::Left => (parent.x - 1, node.x + node.width as i32, CONN_RIGHT),
+            _ => (parent.x + parent.width as i32, node.x - 1, CONN_LEFT),
+        };
+        // Twigs bend right next to the child so siblings share one tidy spine.
+        let spine_x = if organic && node.depth >= 2 {
+            if node.side == MindSide::Left { end_x + 1 } else { end_x - 1 }
+        } else {
+            (start_x + end_x) / 2
+        };
+        grid.add_h_seg(start_x, spine_x, py, col);
+        grid.add_v_seg(spine_x, py, cy, col);
+        grid.add_h_seg(spine_x, end_x, cy, col);
+        grid.or_bits(start_x, py, stub, col);
+        grid.or_bits(end_x, cy, if stub == CONN_LEFT { CONN_RIGHT } else { CONN_LEFT }, col);
     }
 
     let buf = f.buffer_mut();
-    grid.render(buf, inner, scroll_x, scroll_y);
-
-    // Draw crisp arrowheads at child attachment points
-    for (vx, vy, ch, col) in arrowheads {
-        let rx = vx - scroll_x;
-        let ry = vy - scroll_y;
-        if rx >= 0 && ry >= 0 && (rx as u16) < inner.width && (ry as u16) < inner.height {
+    light.render(buf, inner, scroll_x, scroll_y);
+    for (&(vx, vy), &(mask, color)) in &heavy.cells {
+        let (rx, ry) = (vx - scroll_x, vy - scroll_y);
+        if rx >= 0 && ry >= 0 && rx < view_w && ry < view_h {
             if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
-                cell.set_char(ch).set_style(Style::default().fg(col));
+                cell.set_char(heavy_mask_to_char(mask))
+                    .set_style(Style::default().fg(color));
             }
         }
     }
 
-    // 2. Render Mind Map Nodes (clipped cleanly, never dangling)
+    // 2. Nodes
     let box_chars = app.config.border_style.table_chars();
     for (idx, node) in app.mind_nodes.iter().enumerate() {
-        let is_sel = idx == app.mind_selected_idx;
-        let col = match node.kind {
-            MindNodeKind::Root => app.theme.accent,
-            MindNodeKind::Task(true) => app.theme.success,
-            MindNodeKind::Task(false) => app.theme.warning,
-            _ => branch_color(&app.theme, node.branch_idx),
-        };
-
-        let fold_suffix = if node.is_collapsed {
-            format!(" [+{}]", node.hidden_descendants)
-        } else if node.has_children {
-            " [−]".to_string()
-        } else {
-            String::new()
-        };
-
-        let full_text = format!("{}{}", node.label, fold_suffix);
-        let left_vx = node.x;
-        let top_vy = node.y;
-        let w = node.width as i32;
-        let h = node.height as i32;
-
-        // Completely offscreen? Skip cleanly.
-        if left_vx + w <= scroll_x
-            || left_vx >= scroll_x + view_w
-            || top_vy + h <= scroll_y
-            || top_vy >= scroll_y + view_h
+        let (w, h) = (node.width as i32, node.height as i32);
+        if node.x + w <= scroll_x
+            || node.x >= scroll_x + view_w
+            || node.y + h <= scroll_y
+            || node.y >= scroll_y + view_h
         {
             continue;
         }
-
-        // Visible clipped rect for click registration
-        let vis_x1 = (left_vx - scroll_x).max(0) as u16;
-        let vis_y1 = (top_vy - scroll_y).max(0) as u16;
-        let vis_x2 = (left_vx + w - scroll_x).min(view_w).max(0) as u16;
-        let vis_y2 = (top_vy + h - scroll_y).min(view_h).max(0) as u16;
+        let vis_x1 = (node.x - scroll_x).max(0) as u16;
+        let vis_y1 = (node.y - scroll_y).max(0) as u16;
+        let vis_x2 = (node.x + w - scroll_x).min(view_w).max(0) as u16;
+        let vis_y2 = (node.y + h - scroll_y).min(view_h).max(0) as u16;
         if vis_x2 > vis_x1 && vis_y2 > vis_y1 {
             app.register_click_region(
-                Rect::new(
-                    inner.x + vis_x1,
-                    inner.y + vis_y1,
-                    vis_x2 - vis_x1,
-                    vis_y2 - vis_y1,
-                ),
+                Rect::new(inner.x + vis_x1, inner.y + vis_y1, vis_x2 - vis_x1, vis_y2 - vis_y1),
                 ClickTarget::SelectMindNode(idx),
             );
         }
-
-        let bg = if is_sel {
-            col
-        } else if node.kind == MindNodeKind::Root {
-            app.theme.bg_selection
+        let is_sel = idx == app.mind_selected_idx;
+        if node.depth == 0 || !organic {
+            draw_mind_card(buf, inner, app, node, is_sel, scroll_x, scroll_y, &box_chars);
         } else {
-            app.theme.bg_elevated
-        };
-        let fg = if is_sel {
-            app.theme.bg
-        } else if node.kind == MindNodeKind::Root {
-            app.theme.fg
-        } else {
-            app.theme.fg
-        };
-        let border_fg = if is_sel { app.theme.warning } else { col };
-        let text_mod = if is_sel || node.kind == MindNodeKind::Root || matches!(node.kind, MindNodeKind::Heading(1 | 2)) {
-            Modifier::BOLD
-        } else {
-            Modifier::empty()
-        };
-
-        if app.mind_compact {
-            // Sleek 1-row pill: `▎ Label [−] `
-            let inner_max = (w - 3).max(1) as usize;
-            let clipped_lbl = truncate_chars(&full_text, inner_max);
-            let pill = format!(" {} ", clipped_lbl);
-            for dx in 0..w {
-                let vx = left_vx + dx;
-                let rx = vx - scroll_x;
-                let ry = top_vy - scroll_y;
-                if rx < 0 || ry < 0 || rx >= view_w || ry >= view_h {
-                    continue;
-                }
-                if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
-                    if dx == 0 {
-                        cell.set_char('▎')
-                            .set_style(Style::default().fg(border_fg).bg(bg));
-                    } else {
-                        cell.set_char(' ')
-                            .set_style(Style::default().fg(fg).bg(bg).add_modifier(text_mod));
-                    }
-                }
-            }
-            put_clipped_str(
-                buf,
-                inner,
-                left_vx + 1 - scroll_x,
-                top_vy - scroll_y,
-                (w - 1).max(0) as u16,
-                &pill,
-                Style::default().fg(fg).bg(bg).add_modifier(text_mod),
-            );
-        } else {
-            // Crisp 3-row box with safe virtual clipping!
-            let inner_max = (w - 4).max(1) as usize;
-            let clipped_lbl = truncate_chars(&full_text, inner_max);
-            let b_style = Style::default()
-                .fg(border_fg)
-                .bg(bg)
-                .add_modifier(if is_sel || node.kind == MindNodeKind::Root {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                });
-            let t_style = Style::default().fg(fg).bg(bg).add_modifier(text_mod);
-
-            for dy in 0..h {
-                let ry = top_vy + dy - scroll_y;
-                if ry < 0 || ry >= view_h {
-                    continue;
-                }
-                for dx in 0..w {
-                    let rx = left_vx + dx - scroll_x;
-                    if rx < 0 || rx >= view_w {
-                        continue;
-                    }
-                    let ch = if dy == 0 {
-                        if dx == 0 {
-                            box_chars.top_left
-                        } else if dx == w - 1 {
-                            box_chars.top_right
-                        } else {
-                            box_chars.horiz
-                        }
-                    } else if dy == h - 1 {
-                        if dx == 0 {
-                            box_chars.bot_left
-                        } else if dx == w - 1 {
-                            box_chars.bot_right
-                        } else {
-                            box_chars.horiz
-                        }
-                    } else if dx == 0 || dx == w - 1 {
-                        box_chars.vert
-                    } else {
-                        ' '
-                    };
-                    let st = if dy == 0 || dy == h - 1 || dx == 0 || dx == w - 1 {
-                        b_style
-                    } else {
-                        t_style
-                    };
-                    if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
-                        cell.set_char(ch).set_style(st);
-                    }
-                }
-            }
-            // Write centered/padded text on middle row
-            put_clipped_str(
-                buf,
-                inner,
-                left_vx + 2 - scroll_x,
-                top_vy + 1 - scroll_y,
-                (w - 4).max(0) as u16,
-                &clipped_lbl,
-                t_style,
-            );
+            draw_mind_label(buf, inner, app, node, is_sel, scroll_x, scroll_y);
         }
     }
 
-    // 3. Draw subtle scroll-overflow indicators if tree extends past viewport
+    // 3. Overflow arrows + minimap when the map is bigger than the view.
     let ind_style = Style::default()
         .fg(app.theme.warning)
         .bg(app.theme.bg_elevated)
         .add_modifier(Modifier::BOLD);
     if scroll_x > 1 {
-        put_clipped_str(buf, inner, 0, (inner.height / 2) as i32, 3, " ◀ ", ind_style);
+        put_clipped_str(buf, inner, 0, view_h / 2, 3, " ◀ ", ind_style);
     }
     if scroll_x + view_w < max_vx {
-        put_clipped_str(
-            buf,
-            inner,
-            view_w - 3,
-            (inner.height / 2) as i32,
-            3,
-            " ▶ ",
-            ind_style,
-        );
+        put_clipped_str(buf, inner, view_w - 3, view_h / 2, 3, " ▶ ", ind_style);
     }
     if scroll_y > 0 {
-        put_clipped_str(buf, inner, (inner.width / 2) as i32, 0, 3, " ▲ ", ind_style);
+        put_clipped_str(buf, inner, view_w / 2, 0, 3, " ▲ ", ind_style);
     }
     if scroll_y + view_h < max_vy {
+        put_clipped_str(buf, inner, view_w / 2, view_h - 1, 3, " ▼ ", ind_style);
+    }
+    let overflow = max_vx > view_w || max_vy > view_h;
+    if overflow && !inspector_shown && view_w >= 60 && view_h >= 14 {
+        // Bottom-right corner, but only over empty space.
+        let mini = Rect::new(inner.x + inner.width - 25, inner.y + inner.height - 9, 24, 8);
+        let covers_node = app.mind_nodes.iter().any(|n| {
+            let nx = inner.x as i32 + n.x - scroll_x;
+            let ny = inner.y as i32 + n.y - scroll_y;
+            nx < (mini.x + mini.width) as i32
+                && mini.x as i32 <= nx + n.width as i32
+                && ny < (mini.y + mini.height) as i32
+                && mini.y as i32 <= ny + n.height as i32
+        });
+        if !covers_node {
+            draw_mind_minimap(buf, mini, app);
+        }
+    }
+}
+
+/// Boxed node: the center card in Organic style, every node in Cards style.
+#[allow(clippy::too_many_arguments)]
+fn draw_mind_card(
+    buf: &mut Buffer,
+    inner: Rect,
+    app: &App,
+    node: &PositionedMindNode,
+    is_sel: bool,
+    scroll_x: i32,
+    scroll_y: i32,
+    box_chars: &crate::theme::TableBoxChars,
+) {
+    let col = mind_node_color(app, node);
+    let is_center = node.depth == 0;
+    let (w, h) = (node.width as i32, node.height as i32);
+    let (bg, fg) = if is_sel && !is_center {
+        (col, app.theme.bg)
+    } else if is_center {
+        (app.theme.bg_selection, app.theme.fg)
+    } else {
+        (app.theme.bg_elevated, app.theme.fg)
+    };
+    let border_fg = if is_sel { app.theme.warning } else { col };
+    let b_style = Style::default().fg(border_fg).bg(bg).add_modifier(Modifier::BOLD);
+    let bold = is_sel || is_center || matches!(node.kind, MindNodeKind::Heading(1 | 2));
+    let t_style = Style::default()
+        .fg(fg)
+        .bg(bg)
+        .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
+
+    for dy in 0..h {
+        for dx in 0..w {
+            let (rx, ry) = (node.x + dx - scroll_x, node.y + dy - scroll_y);
+            if rx < 0 || ry < 0 || rx >= inner.width as i32 || ry >= inner.height as i32 {
+                continue;
+            }
+            let edge_x = dx == 0 || dx == w - 1;
+            let ch = match (dy == 0, dy == h - 1) {
+                (true, _) if dx == 0 => box_chars.top_left,
+                (true, _) if dx == w - 1 => box_chars.top_right,
+                (true, _) => box_chars.horiz,
+                (_, true) if dx == 0 => box_chars.bot_left,
+                (_, true) if dx == w - 1 => box_chars.bot_right,
+                (_, true) => box_chars.horiz,
+                _ if edge_x => box_chars.vert,
+                _ => ' ',
+            };
+            let st = if dy == 0 || dy == h - 1 || edge_x { b_style } else { t_style };
+            if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
+                cell.set_char(ch).set_style(st);
+            }
+        }
+    }
+
+    let text_w = (w - 4).max(0) as u16;
+    if is_center && app.mind_style == MindStyle::Organic {
+        // Centered title lines + a stats line.
+        for (i, line) in node.lines.iter().enumerate() {
+            let lw = UnicodeWidthStr::width(line.as_str()) as i32;
+            let x = node.x + (w - lw) / 2;
+            put_clipped_str(buf, inner, x - scroll_x, node.y + 1 + i as i32 - scroll_y, text_w + 2, line, t_style);
+        }
+        let ideas = app.mind_nodes.len().saturating_sub(1)
+            + app.mind_nodes.iter().map(|n| n.hidden_descendants).sum::<usize>();
+        let stats = crate::mindmap::tree::root_stats(ideas, node.tasks_done, node.tasks_total);
+        let sw = UnicodeWidthStr::width(stats.as_str()) as i32;
         put_clipped_str(
             buf,
             inner,
-            (inner.width / 2) as i32,
-            view_h - 1,
-            3,
-            " ▼ ",
-            ind_style,
+            node.x + (w - sw) / 2 - scroll_x,
+            node.y + h - 2 - scroll_y,
+            text_w + 2,
+            &stats,
+            Style::default().fg(app.theme.fg_dim).bg(bg),
         );
+        return;
+    }
+
+    let label = node.lines.first().cloned().unwrap_or_default();
+    let badge = node.badge();
+    let text = if badge.is_empty() { label } else { format!("{} {}", label, badge) };
+    put_clipped_str(
+        buf,
+        inner,
+        node.x + 2 - scroll_x,
+        node.y + h / 2 - scroll_y,
+        text_w,
+        &truncate_chars(&text, text_w as usize),
+        t_style,
+    );
+}
+
+/// Lightweight Organic node: color-filled pill for main branches, plain text further out.
+fn draw_mind_label(
+    buf: &mut Buffer,
+    inner: Rect,
+    app: &App,
+    node: &PositionedMindNode,
+    is_sel: bool,
+    scroll_x: i32,
+    scroll_y: i32,
+) {
+    let col = mind_node_color(app, node);
+    let pill = node.depth == 1;
+    let (bg, fg) = if is_sel {
+        (if pill { app.theme.warning } else { col }, app.theme.bg)
+    } else if pill {
+        (col, app.theme.bg)
+    } else {
+        let fg = match node.kind {
+            MindNodeKind::Heading(_) | MindNodeKind::Root => col,
+            MindNodeKind::Task(true) => app.theme.success,
+            _ => app.theme.fg,
+        };
+        (app.theme.bg_panel, fg)
+    };
+    let mut modifier = Modifier::empty();
+    if is_sel || pill || matches!(node.kind, MindNodeKind::Heading(1 | 2)) {
+        modifier |= Modifier::BOLD;
+    }
+    if node.kind == MindNodeKind::Task(true) && !is_sel {
+        modifier |= Modifier::DIM;
+    }
+    let style = Style::default().fg(fg).bg(bg).add_modifier(modifier);
+    let w = node.width as i32;
+    let badge = node.badge();
+    let last = node.lines.len().saturating_sub(1);
+
+    for (i, line) in node.lines.iter().enumerate() {
+        let ry = node.y + i as i32 - scroll_y;
+        // Paint the background across the node's width (pills / selection highlight).
+        if pill || is_sel {
+            put_clipped_str(buf, inner, node.x - scroll_x, ry, w as u16, &" ".repeat(w as usize), style);
+        }
+        let lw = UnicodeWidthStr::width(line.as_str()) as i32;
+        // Left-side labels hug their connector on the right.
+        let x = if node.side == MindSide::Left && !pill {
+            let bw = if i == last && !badge.is_empty() {
+                UnicodeWidthStr::width(badge.as_str()) as i32 + 1
+            } else {
+                0
+            };
+            node.x + w - 1 - lw - bw
+        } else {
+            node.x + 1
+        };
+        put_clipped_str(buf, inner, x - scroll_x, ry, lw as u16, line, style);
+        if i == last && !badge.is_empty() {
+            let badge_style = if pill || is_sel {
+                style
+            } else {
+                Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_panel)
+            };
+            put_clipped_str(
+                buf,
+                inner,
+                x + lw + 1 - scroll_x,
+                ry,
+                UnicodeWidthStr::width(badge.as_str()) as u16,
+                &badge,
+                badge_style,
+            );
+        }
+    }
+}
+
+/// Overview of the whole map with the visible region shaded, drawn into `mini` (screen coords).
+fn draw_mind_minimap(buf: &mut Buffer, mini: Rect, app: &App) {
+    let view = app.mind_viewport.get();
+    let extent = (view.extent.0.max(1), view.extent.1.max(1));
+    let (mw, mh) = (mini.width as i32, mini.height as i32);
+    if mw < 8 || mh < 4 {
+        return;
+    }
+    let (cw, ch) = (mw - 2, mh - 2);
+    let frame_style = Style::default().fg(app.theme.fg_muted).bg(app.theme.bg_elevated);
+    let put = |buf: &mut Buffer, dx: i32, dy: i32, glyph: &str, st: Style| {
+        if let Some(cell) = buf.cell_mut((mini.x + dx as u16, mini.y + dy as u16)) {
+            cell.set_symbol(glyph).set_style(st);
+        }
+    };
+
+    for dy in 0..mh {
+        for dx in 0..mw {
+            let edge = dx == 0 || dy == 0 || dx == mw - 1 || dy == mh - 1;
+            let glyph = match (dx, dy) {
+                (0, 0) => "╭",
+                (x, 0) if x == mw - 1 => "╮",
+                (0, y) if y == mh - 1 => "╰",
+                (x, y) if x == mw - 1 && y == mh - 1 => "╯",
+                (_, 0) => "─",
+                (_, y) if y == mh - 1 => "─",
+                _ if edge => "│",
+                _ => " ",
+            };
+            let mut st = frame_style;
+            if !edge {
+                // Shade cells covering the part of the map that is currently visible.
+                let vx0 = (dx - 1) * extent.0 / cw;
+                let vx1 = dx * extent.0 / cw;
+                let vy0 = (dy - 1) * extent.1 / ch;
+                let vy1 = dy * extent.1 / ch;
+                if vx1 > view.scroll.0
+                    && vx0 < view.scroll.0 + view.width as i32
+                    && vy1 > view.scroll.1
+                    && vy0 < view.scroll.1 + view.height as i32
+                {
+                    st = st.bg(app.theme.bg_selection);
+                }
+            }
+            put(buf, dx, dy, glyph, st);
+        }
+    }
+    for (i, c) in " overview ".chars().enumerate() {
+        if 2 + (i as i32) < mw - 1 {
+            put(buf, 2 + i as i32, 0, &c.to_string(), frame_style);
+        }
+    }
+
+    for (idx, n) in app.mind_nodes.iter().enumerate() {
+        let mx = (1 + (n.x + n.width as i32 / 2) * cw / extent.0).clamp(1, cw);
+        let my = (1 + n.anchor_y() * ch / extent.1).clamp(1, ch);
+        let is_sel = idx == app.mind_selected_idx;
+        let (glyph, fg) = match (is_sel, n.depth) {
+            (true, _) => ("◆", app.theme.warning),
+            (_, 0) => ("●", app.theme.accent),
+            (_, 1) => ("■", branch_color(&app.theme, n.branch_idx)),
+            _ => ("·", branch_color(&app.theme, n.branch_idx)),
+        };
+        // Don't let a dot overwrite the selection marker or a branch square.
+        let existing = buf
+            .cell((mini.x + mx as u16, mini.y + my as u16))
+            .map(|c| c.symbol().to_string())
+            .unwrap_or_default();
+        if !is_sel && (existing == "◆" || (existing == "■" && glyph == "·")) {
+            continue;
+        }
+        let bg = buf
+            .cell((mini.x + mx as u16, mini.y + my as u16))
+            .map(|c| c.bg)
+            .unwrap_or(app.theme.bg_elevated);
+        put(buf, mx, my, glyph, Style::default().fg(fg).bg(bg));
+    }
+}
+
+fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
+    let Some(node) = app.mind_nodes.get(app.mind_selected_idx) else {
+        return;
+    };
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(app.theme.border))
+        .style(Style::default().bg(app.theme.bg_panel));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 12 {
+        return;
+    }
+    let w = inner.width.saturating_sub(2) as usize;
+    let col = mind_node_color(app, node);
+    let heading = Style::default().fg(app.theme.fg_muted).add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut link_rows: Vec<(u16, crate::markdown::wikilinks::WikiLink)> = Vec::new();
+
+    for l in wrap_lines(&[node.label.clone()], w.saturating_sub(2), 3) {
+        let prefix = if lines.is_empty() { "◆ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(col)),
+            Span::styled(l, Style::default().fg(app.theme.fg).add_modifier(Modifier::BOLD)),
+        ]));
+    }
+    let kind = match node.kind {
+        MindNodeKind::Root => "Note".to_string(),
+        MindNodeKind::Heading(l) => format!("Heading {}", l),
+        MindNodeKind::Bullet => "Bullet".to_string(),
+        MindNodeKind::Task(true) => "Task · done".to_string(),
+        MindNodeKind::Task(false) => "Task · open".to_string(),
+        MindNodeKind::Link => "Link".to_string(),
+    };
+    let mut meta = format!("{} · line {}", kind, node.source_line + 1);
+    if node.tasks_total > 0 && !matches!(node.kind, MindNodeKind::Task(_)) {
+        meta.push_str(&format!(" · ☑ {}/{}", node.tasks_done, node.tasks_total));
+    }
+    lines.push(Line::from(Span::styled(format!("  {}", meta), Style::default().fg(app.theme.fg_dim))));
+    if node.tasks_total > 0 && !matches!(node.kind, MindNodeKind::Task(_)) {
+        let bar_w = w.saturating_sub(4).min(24);
+        let filled = node.tasks_done * bar_w / node.tasks_total.max(1);
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled("█".repeat(filled), Style::default().fg(app.theme.success)),
+            Span::styled("░".repeat(bar_w - filled), Style::default().fg(app.theme.fg_muted)),
+        ]));
+    }
+
+    let preview = app.mind_node_preview(node, 8);
+    if !preview.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  NOTES", heading)));
+        for l in wrap_lines(&preview, w.saturating_sub(2), 7) {
+            lines.push(Line::from(Span::styled(format!("  {}", l), Style::default().fg(app.theme.fg))));
+        }
+    }
+
+    let links = app.mind_node_links(node);
+    if !links.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  LINKS  [o] dive into map", heading)));
+        for link in links.into_iter().take(6) {
+            let resolved = app.vault.resolve_link_target(&link.target).is_some();
+            let shown = link.alias.clone().unwrap_or_else(|| link.target.clone());
+            let fg = if resolved { app.theme.wikilink } else { app.theme.wikilink_missing };
+            link_rows.push((lines.len() as u16, link));
+            lines.push(Line::from(vec![
+                Span::styled("  ↗ ", Style::default().fg(fg)),
+                Span::styled(truncate_chars(&shown, w.saturating_sub(4)), Style::default().fg(fg)),
+            ]));
+        }
+    }
+
+    let key = |k: &'static str, what: &'static str| {
+        vec![
+            Span::styled(k, Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(what, Style::default().fg(app.theme.fg_dim)),
+        ]
+    };
+    let mut keys: Vec<Line> = vec![
+        Line::from(Span::styled("  ACTIONS", heading)),
+        Line::from([key("  a ", "add idea   "), key("A ", "sibling")].concat()),
+        Line::from([key("  r ", "rename     "), key("x ", "tick task")].concat()),
+        Line::from([key("  z ", "focus      "), key("⌫ ", "zoom out")].concat()),
+        Line::from([key("  ↵ ", "read note  "), key("o ", "follow link")].concat()),
+    ];
+    if !node.editable {
+        keys.push(Line::from(Span::styled(
+            "  (```mindmap block: read-only)",
+            Style::default().fg(app.theme.fg_muted),
+        )));
+    }
+    let room = inner.height as usize;
+    let view = app.mind_viewport.get();
+    let overflow = view.extent.0 > view.width as i32 || view.extent.1 > view.height as i32;
+    let mini_h = 8usize;
+    let mut mini_row = None;
+    if lines.len() + keys.len() + 1 <= room {
+        let mut pad = room - lines.len() - keys.len();
+        if overflow && pad > mini_h + 1 {
+            pad -= mini_h + 1;
+            lines.extend(std::iter::repeat_n(Line::from(""), pad));
+            mini_row = Some(lines.len() as u16);
+            lines.extend(std::iter::repeat_n(Line::from(""), mini_h + 1));
+        } else {
+            lines.extend(std::iter::repeat_n(Line::from(""), pad));
+        }
+        lines.extend(keys);
+    }
+
+    for (row, link) in link_rows {
+        if row < inner.height {
+            app.register_click_region(
+                Rect::new(inner.x, inner.y + row, inner.width, 1),
+                ClickTarget::FollowWikiLink {
+                    target: link.target,
+                    subpath: link.subpath,
+                },
+            );
+        }
+    }
+    f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height));
+    if let Some(row) = mini_row {
+        let mini = Rect::new(inner.x + 2, inner.y + row, inner.width.saturating_sub(4).min(30), mini_h as u16);
+        draw_mind_minimap(f.buffer_mut(), mini, app);
     }
 }
 

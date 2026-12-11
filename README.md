@@ -39,10 +39,14 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 - Switch vaults live anytime with **`V`** or **`:vault`** without restarting.
 
 ### 3-in-1 Visual Suite (`4 Mind Map`, press `m` to cycle)
-1. **Radial & Tree Heading Mind Map**:
-   - **Bidirectional Radial Mind Map** (root centered with balanced left/right branches) or **Left-to-Right Tree** (`L`).
-   - Rainbow per-branch color coding, seamless Unicode box-drawing connectors, **Boxed / Compact** density toggle (`c`), descendant fold counts (`[+3]`), fold/expand-all (`e`), breadcrumb trail, and `Enter` / double-click to jump straight to that heading in your note.
-   - Also parses explicit ```` ```mindmap ```` indented code blocks.
+1. **Heading Mind Map — a live, editable map of any note**:
+   - **Organic style**: the note as a center card, color-filled main branches on heavy trunks, and lightweight wrapped text for deeper ideas — nothing is cut off. Classic boxed **Cards** style with `c`.
+   - **Auto layout** (`L` cycles Auto → Radial → Tree): balanced Radial when the note fits, a one-sided Tree when it doesn't, and **auto-fit folding** of the outermost branches on open (`⊕12` badges; `Space` unfolds, `e` expands all).
+   - **Edit from the map** — changes are written straight back into the Markdown: `a` add idea (bullet under a heading, nested bullet under a bullet, sub-heading where the section already has them), `A` add sibling, `r` rename (keeps `[[links]]`, checkboxes and heading levels), `x` tick task.
+   - Nested bullet outlines become real branches; headings show **task progress** (`☑3/5`).
+   - **Inspector panel** (`p`): the selected idea's notes, task progress bar, clickable `[[links]]`, and an **overview minimap** with the visible region shaded when the map is larger than the screen.
+   - **Focus mode** (`z` / `Backspace`) re-centers the map on one branch; **`o` dives into the mind map of a linked note** (`Alt+←` to come back); `Enter` / double-click jumps to the heading in your note.
+   - Also renders explicit ```` ```mindmap ```` indented code blocks (read-only).
 2. **`[[Wikilink]]` Knowledge Graph**:
    - Auto-fitting viewport with aspect-ratio-aware **Force-Directed** layout and **Concentric Radial Rings** layout (`L`).
    - **Obsidian focus dimming**: selecting a node brightly highlights its direct outgoing & incoming connections and 1-hop neighbors while dimming unrelated nodes.
@@ -262,7 +266,9 @@ You can also check or update manually anytime:
 | Mode | Key | Action |
 | :--- | :--- | :--- |
 | **All Modes** | `m` | Cycle `Heading Mind Map` → `Wikilink Graph` → `Obsidian .canvas` |
-| **Heading Map** | `L` / `c` / `d` | Toggle Radial/Tree · Boxed/Compact · Include/Hide bullets & tasks |
+| **Heading Map** | `a` / `A` / `r` / `x` | Add idea · Add sibling · Rename · Tick task — all saved into the note |
+| **Heading Map** | `z` / `Backspace` / `o` / `p` | Focus branch · Zoom out · Dive into a linked note's map · Toggle inspector |
+| **Heading Map** | `L` / `c` / `d` | Cycle Auto/Radial/Tree · Organic/Cards style · Include/Hide bullets & tasks |
 | **Heading Map** | `Space` / `e` / `Enter` | Fold/unfold branch · Fold/expand all · Jump to heading in note |
 | **Heading Map** | `h`/`j`/`k`/`l` · `H`/`J`/`K` · `0` | Navigate nodes · Pan canvas · Re-center |
 | **Knowledge Graph** | `g` / `L` / `[` / `]` | Toggle Local/Global · Force/Radial layout · Adjust Local hop depth (`1–4`) |

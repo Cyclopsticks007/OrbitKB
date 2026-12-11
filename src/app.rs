@@ -21,8 +21,9 @@ use crate::markdown::{
 };
 use crate::mindmap::canvas::CanvasDoc;
 use crate::mindmap::graph::{GraphOptions, KnowledgeGraph};
+use crate::mindmap::edit::{self as mind_edit, EditTarget};
 use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind_tree};
-use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode};
+use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode, MindStyle};
 use crate::seed::{VaultTemplate, create_orbit_vault, import_vault_into_orbit};
 use crate::theme::{IconSet, Theme};
 use crate::todo::{TodoActivityEntry, TodoDoc, TodoFilter, TodoItem};
@@ -277,6 +278,23 @@ pub fn sanitize_vault_folder_name(raw: &str) -> String {
     }
 }
 
+/// Size and scroll of the heading mind map panel, recorded while drawing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MindViewport {
+    pub width: u16,
+    pub height: u16,
+    pub scroll: (i32, i32),
+    pub extent: (i32, i32),
+}
+
+/// Which mind map edit dialog to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MindEditKind {
+    AddChild,
+    AddSibling,
+    Rename,
+}
+
 #[derive(Debug, Clone)]
 pub enum InputAction {
     NewNote,
@@ -296,6 +314,9 @@ pub enum InputAction {
     AddCanvasNode,
     AddCanvasFileNode,
     EditCanvasNode(usize),
+    MindAddChild(EditTarget),
+    MindAddSibling(EditTarget),
+    MindRename(EditTarget),
 }
 
 #[derive(Debug, Clone)]
@@ -583,7 +604,21 @@ pub struct App {
     // Mind Map / Graph / Canvas state
     pub mind_mode: MindMapSubMode,
     pub mind_layout: MindMapLayout,
-    pub mind_compact: bool,
+    pub mind_style: MindStyle,
+    /// Focus-mode stack of node ids (last = branch currently shown as the map's center).
+    pub mind_focus: Vec<usize>,
+    /// Labels from the note root down to (not including) the focused branch.
+    pub mind_focus_trail: Vec<String>,
+    /// Show the right-hand node inspector panel when there is room.
+    pub mind_inspector: bool,
+    /// Layout actually used for the current map (resolves `Auto`).
+    pub mind_effective_layout: MindMapLayout,
+    /// Panel size the current layout was computed for.
+    pub mind_layout_view: (u16, u16),
+    /// Map panel geometry from the last frame (used for auto-fit and the minimap).
+    pub mind_viewport: std::cell::Cell<MindViewport>,
+    /// Fold deeper branches to fit the panel once the note's first frame has been drawn.
+    pub mind_autofit_pending: bool,
     pub mind_include_bullets: bool,
     pub mind_collapsed: HashSet<usize>,
     pub mind_nodes: Vec<PositionedMindNode>,
@@ -672,8 +707,15 @@ impl App {
             base_col_cursor: 0,
             evaluated_base: None,
             mind_mode: MindMapSubMode::HeadingTree,
-            mind_layout: MindMapLayout::Radial,
-            mind_compact: false,
+            mind_layout: MindMapLayout::Auto,
+            mind_style: MindStyle::Organic,
+            mind_focus: Vec::new(),
+            mind_focus_trail: Vec::new(),
+            mind_inspector: true,
+            mind_effective_layout: MindMapLayout::Radial,
+            mind_layout_view: (0, 0),
+            mind_viewport: std::cell::Cell::new(MindViewport::default()),
+            mind_autofit_pending: true,
             mind_include_bullets: true,
             mind_collapsed: HashSet::new(),
             mind_nodes: Vec::new(),
@@ -1047,6 +1089,8 @@ impl App {
                     self.parsed_note = Some(parse_markdown_document(&note.raw_content));
                 }
                 self.mind_collapsed.clear();
+                self.mind_focus.clear();
+                self.mind_autofit_pending = true;
                 self.mind_selected_idx = 0;
                 self.mind_pan = (0, 0);
                 self.refresh_mindmap_and_graph();
@@ -1116,6 +1160,383 @@ impl App {
         }
     }
 
+    /// Called after every frame: lets the heading mind map react to the panel size it got.
+    pub fn after_draw(&mut self) {
+        let view = self.mind_viewport.get();
+        if self.tab != ActiveTab::MindMap
+            || self.mind_mode != MindMapSubMode::HeadingTree
+            || view.width == 0
+        {
+            return;
+        }
+        // Re-resolve the Auto layout when the panel size changed (first frame, resize).
+        if self.mind_layout == MindMapLayout::Auto && self.mind_layout_view != (view.width, view.height) {
+            self.refresh_mindmap_and_graph();
+        }
+        if self.mind_autofit_pending {
+            self.mind_autofit_pending = false;
+            self.mind_autofit();
+        }
+    }
+
+    /// Fold branches one at a time — always the one reaching furthest out (or, for height, the
+    /// deepest branch with the most visible ideas) — until the map fits the panel.
+    pub fn mind_autofit(&mut self) {
+        let view = self.mind_viewport.get();
+        let (vw, vh) = (view.width as i32, view.height as i32);
+        if vw == 0 || !self.mind_collapsed.is_empty() || !self.mind_focus.is_empty() {
+            return;
+        }
+        let mut folded = 0usize;
+        for _ in 0..256 {
+            let nodes = &self.mind_nodes;
+            let Some(root) = nodes.iter().find(|n| n.depth == 0) else {
+                break;
+            };
+            let max_x = nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
+            let max_y = nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
+            let too_wide = max_x > vw;
+            if !too_wide && max_y <= vh {
+                break;
+            }
+            let by_id: std::collections::HashMap<usize, &PositionedMindNode> =
+                nodes.iter().map(|n| (n.id, n)).collect();
+            let center = root.x + root.width as i32 / 2;
+            let candidate = if too_wide {
+                // The idea sticking out furthest; fold its parent.
+                nodes
+                    .iter()
+                    .filter(|n| n.depth >= 2)
+                    .max_by_key(|n| {
+                        let reach = if n.side == crate::mindmap::tree::MindSide::Left {
+                            center - n.x
+                        } else {
+                            n.x + n.width as i32 - center
+                        };
+                        (reach, n.depth)
+                    })
+                    .and_then(|n| n.parent_id)
+            } else {
+                // Too tall: the deepest branch with the most visible ideas.
+                nodes
+                    .iter()
+                    .filter(|n| n.depth >= 1 && !n.children_ids.is_empty())
+                    .max_by_key(|n| (n.depth, n.children_ids.len()))
+                    .map(|n| n.id)
+            };
+            let Some(id) = candidate.filter(|id| by_id.get(id).is_some_and(|n| n.depth >= 1)) else {
+                break;
+            };
+            self.mind_collapsed.insert(id);
+            folded += 1;
+            self.refresh_mindmap_and_graph();
+        }
+        if folded > 0 {
+            self.mind_selected_idx = self.mind_nodes.iter().position(|n| n.depth == 0).unwrap_or(0);
+            self.status_msg = format!(
+                "Folded {} branch{} to fit — Space unfolds · e expands all · z focuses a branch",
+                folded,
+                if folded == 1 { "" } else { "es" }
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Heading mind map: focus, write-back editing, links
+    // ------------------------------------------------------------------------
+
+    fn mind_selected(&self) -> Option<PositionedMindNode> {
+        self.mind_nodes.get(self.mind_selected_idx).cloned()
+    }
+
+    fn mind_select_line(&mut self, line: usize) -> bool {
+        if let Some(pos) = self.mind_nodes.iter().position(|n| n.source_line == line) {
+            self.mind_selected_idx = pos;
+            self.mind_pan = (0, 0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Show only the selected branch, centered (`z`).
+    pub fn mind_focus_selected(&mut self) {
+        let Some(node) = self.mind_selected() else {
+            return;
+        };
+        if node.depth == 0 {
+            self.status_msg = format!("Already centered on '{}' — Backspace zooms out", node.label);
+            return;
+        }
+        if !node.has_children {
+            self.status_msg = format!("'{}' has no sub-ideas to focus on", node.label);
+            return;
+        }
+        self.mind_collapsed.remove(&node.id);
+        self.mind_focus.push(node.id);
+        self.refresh_mindmap_and_graph();
+        self.mind_selected_idx = self.mind_nodes.iter().position(|n| n.id == node.id).unwrap_or(0);
+        self.mind_pan = (0, 0);
+        self.status_msg = format!("◎ Focus: {} — Backspace to zoom out", node.label);
+    }
+
+    /// Leave the innermost focus (`Backspace` / `Z`).
+    pub fn mind_unfocus(&mut self) {
+        let Some(id) = self.mind_focus.pop() else {
+            self.status_msg = "Showing the whole note".to_string();
+            return;
+        };
+        self.refresh_mindmap_and_graph();
+        self.mind_selected_idx = self.mind_nodes.iter().position(|n| n.id == id).unwrap_or(0);
+        self.mind_pan = (0, 0);
+        self.status_msg = if self.mind_focus.is_empty() {
+            "Showing the whole note".to_string()
+        } else {
+            "Zoomed out one level".to_string()
+        };
+    }
+
+    fn mind_note_raw(&self) -> Option<(String, String)> {
+        let rel = self.active_file.clone()?;
+        let raw = self.vault.notes.get(&rel)?.raw_content.clone();
+        Some((rel, raw))
+    }
+
+    /// Open the add/rename dialog for the selected node (`a`, `A`, `r`).
+    pub fn mind_open_edit_dialog(&mut self, kind: MindEditKind) {
+        let Some(node) = self.mind_selected() else {
+            return;
+        };
+        if !node.editable {
+            self.status_msg =
+                "This map comes from a ```mindmap block — edit the block in the note ([e] in 2 Note)."
+                    .to_string();
+            return;
+        }
+        let Some((_, raw)) = self.mind_note_raw() else {
+            return;
+        };
+        let target = EditTarget::from(&node);
+        let is_root = node.kind == crate::mindmap::tree::MindNodeKind::Root;
+        self.modal = match kind {
+            MindEditKind::AddChild => ModalOverlay::InputDialog {
+                title: "Add Idea".to_string(),
+                prompt: format!("New idea under '{}':", node.label),
+                value: String::new(),
+                action: InputAction::MindAddChild(target),
+            },
+            MindEditKind::AddSibling if is_root => ModalOverlay::InputDialog {
+                title: "Add Idea".to_string(),
+                prompt: format!("New main branch for '{}':", node.label),
+                value: String::new(),
+                action: InputAction::MindAddChild(target),
+            },
+            MindEditKind::AddSibling => ModalOverlay::InputDialog {
+                title: "Add Sibling Idea".to_string(),
+                prompt: format!("New idea next to '{}':", node.label),
+                value: String::new(),
+                action: InputAction::MindAddSibling(target),
+            },
+            MindEditKind::Rename => {
+                let Some(current) = mind_edit::raw_text(&raw, &target) else {
+                    self.status_msg = if is_root {
+                        "The center is the note itself — rename the note with [r] in 1 Vault."
+                            .to_string()
+                    } else {
+                        "Couldn't read this idea's text from the note.".to_string()
+                    };
+                    return;
+                };
+                ModalOverlay::InputDialog {
+                    title: "Rename Idea".to_string(),
+                    prompt: format!("Rename '{}' to:", node.label),
+                    value: current,
+                    action: InputAction::MindRename(target),
+                }
+            }
+        };
+    }
+
+    /// Tick / untick the selected task (`x`).
+    pub fn mind_toggle_selected_task(&mut self) {
+        let Some(node) = self.mind_selected() else {
+            return;
+        };
+        if !matches!(node.kind, crate::mindmap::tree::MindNodeKind::Task(_)) {
+            self.status_msg = "Select a task (☐) to tick it off".to_string();
+            return;
+        }
+        let line = node.source_line;
+        self.mind_apply_edit(|md| mind_edit::toggle_task(md, line), Some(line), None);
+    }
+
+    fn mind_apply_insert(&mut self, f: impl FnOnce(&str) -> Option<mind_edit::Inserted>) {
+        let Some((_, raw)) = self.mind_note_raw() else {
+            return;
+        };
+        let Some(ins) = f(&raw) else {
+            self.status_msg = "Couldn't add that idea to the note.".to_string();
+            return;
+        };
+        let line = ins.line;
+        self.mind_apply_edit(move |_| Some(ins.content), Some(line), Some(line));
+    }
+
+    /// Save an edited version of the active note and keep the map's folds, focus and selection.
+    fn mind_apply_edit(
+        &mut self,
+        f: impl FnOnce(&str) -> Option<String>,
+        select_line: Option<usize>,
+        inserted_line: Option<usize>,
+    ) {
+        let Some((rel, raw)) = self.mind_note_raw() else {
+            self.status_msg = "Open a Markdown note to edit its mind map.".to_string();
+            return;
+        };
+        let Some(updated) = f(&raw) else {
+            self.status_msg = "Couldn't apply that change to the note.".to_string();
+            return;
+        };
+        if let Err(e) = self.vault.save_text_file(&rel, &updated) {
+            self.status_msg = format!("✗ {}", e);
+            return;
+        }
+        let Some(note) = self.vault.notes.get(&rel) else {
+            return;
+        };
+        self.parsed_note = Some(parse_markdown_document(&note.raw_content));
+        let tree = build_note_mind_tree(
+            note.display_title(),
+            &note.raw_content,
+            self.mind_include_bullets,
+        );
+
+        let mut shown_hint = "";
+        if let Some(new_id) = inserted_line.and_then(|l| tree.id_at_line(l)) {
+            // Ids follow document order, so every node after the new one moved up by one.
+            let shift = |id: usize| if id >= new_id { id + 1 } else { id };
+            self.mind_collapsed = self.mind_collapsed.iter().map(|&id| shift(id)).collect();
+            for id in &mut self.mind_focus {
+                *id = shift(*id);
+            }
+            // Unfold the branch the idea went into; leave focus if it landed outside it.
+            if let Some(path) = tree.path_to(new_id) {
+                for n in &path {
+                    self.mind_collapsed.remove(&n.id);
+                }
+                if let Some(&focus) = self.mind_focus.last() {
+                    if !path.iter().any(|n| n.id == focus) {
+                        self.mind_focus.clear();
+                    }
+                }
+            }
+        } else if inserted_line.is_some() && !self.mind_include_bullets {
+            shown_hint = " (bullets are hidden — press [d] to show them)";
+        }
+
+        self.refresh_mindmap_and_graph();
+        if let Some(line) = select_line {
+            self.mind_select_line(line);
+        }
+        self.status_msg = format!("✓ Saved {}{}", rel, shown_hint);
+    }
+
+    /// `[[links]]` inside the node's part of the note (whole note for the center).
+    pub fn mind_node_links(&self, node: &PositionedMindNode) -> Vec<crate::markdown::wikilinks::WikiLink> {
+        let Some((_, raw)) = self.mind_note_raw() else {
+            return Vec::new();
+        };
+        let end = match node.kind {
+            crate::mindmap::tree::MindNodeKind::Root | crate::mindmap::tree::MindNodeKind::Heading(_) => {
+                node.end_line
+            }
+            _ => node.last_line + 1,
+        };
+        let mut links = Vec::new();
+        for (idx, line) in raw.lines().enumerate().take(end).skip(node.source_line) {
+            crate::markdown::wikilinks::extract_wikilinks_from_line(line, idx, &mut links);
+        }
+        let mut seen = HashSet::new();
+        links.retain(|l| !l.target.is_empty() && !l.is_embed && seen.insert(l.target.to_ascii_lowercase()));
+        links
+    }
+
+    /// Plain-text preview of the node's own content (until its first sub-heading).
+    pub fn mind_node_preview(&self, node: &PositionedMindNode, max_lines: usize) -> Vec<String> {
+        let Some((_, raw)) = self.mind_note_raw() else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = raw.lines().collect();
+        let (start, end) = match node.kind {
+            crate::mindmap::tree::MindNodeKind::Root => {
+                // Skip frontmatter and the note's own `# Title` line.
+                let body = crate::yaml::extract_frontmatter(&raw).2;
+                let title_line = lines
+                    .get(node.source_line)
+                    .is_some_and(|l| l.trim_start().starts_with('#'));
+                let start = if title_line { node.source_line + 1 } else { body };
+                (start.max(body), node.end_line)
+            }
+            crate::mindmap::tree::MindNodeKind::Heading(_) => (node.source_line + 1, node.end_line),
+            _ => (node.source_line, node.last_line + 1),
+        };
+        let mut out = Vec::new();
+        let mut in_fence = false;
+        for line in lines.iter().take(end.min(lines.len())).skip(start) {
+            let t = line.trim();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence && t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
+                break; // stop at the first sub-heading
+            }
+            if t.is_empty() || in_fence || t.starts_with("|") || t.starts_with("![[") {
+                continue;
+            }
+            // Blockquotes / callouts: drop `>` markers and turn `[!TIP] Title` into `TIP · Title`.
+            let t = t.trim_start_matches('>').trim();
+            let t = match t.strip_prefix("[!").and_then(|r| r.split_once(']')) {
+                Some((kind, rest)) => format!(
+                    "{} · {}",
+                    kind.trim_end_matches(['+', '-']).to_uppercase(),
+                    rest.trim()
+                ),
+                None => t.to_string(),
+            };
+            if t.is_empty() {
+                continue;
+            }
+            out.push(crate::mindmap::tree::clean_inline_markup(&t));
+            if out.len() >= max_lines {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Dive into the mind map of the first note linked from the selected branch (`o`).
+    pub fn mind_follow_first_link(&mut self) {
+        let Some(node) = self.mind_selected() else {
+            return;
+        };
+        let target = self
+            .mind_node_links(&node)
+            .into_iter()
+            .filter_map(|l| self.vault.resolve_link_target(&l.target))
+            .find(|rel| self.vault.notes.contains_key(rel));
+        match target {
+            Some(rel) => {
+                self.load_file(&rel, true);
+                self.tab = ActiveTab::MindMap;
+                self.status_msg = format!("↗ Mind map of {} — Alt+← to go back", rel);
+            }
+            None => {
+                self.status_msg = format!("No [[links]] to other notes in '{}'", node.label);
+            }
+        }
+    }
+
     pub fn refresh_mindmap_and_graph(&mut self) {
         if let Some(rel) = &self.active_file {
             if let Some(note) = self.vault.notes.get(rel) {
@@ -1124,12 +1545,55 @@ impl App {
                     &note.raw_content,
                     self.mind_include_bullets,
                 );
-                self.mind_nodes = layout_mind_tree(
-                    &tree,
-                    &self.mind_collapsed,
-                    self.mind_layout,
-                    self.mind_compact,
-                );
+                // Focus mode: show only the focused branch (drop stale ids after edits).
+                while let Some(&id) = self.mind_focus.last() {
+                    if tree.find(id).is_some_and(|n| !n.children.is_empty()) {
+                        break;
+                    }
+                    self.mind_focus.pop();
+                }
+                self.mind_focus_trail = self
+                    .mind_focus
+                    .last()
+                    .and_then(|&id| tree.path_to(id))
+                    .map(|path| {
+                        path[..path.len() - 1]
+                            .iter()
+                            .map(|n| n.label.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let shown = self
+                    .mind_focus
+                    .last()
+                    .and_then(|&id| tree.find(id))
+                    .unwrap_or(&tree);
+                let mut layout = self.mind_layout;
+                let mut nodes = layout_mind_tree(shown, &self.mind_collapsed, layout, self.mind_style);
+                if layout == MindMapLayout::Auto {
+                    // Radial when it fits the panel, otherwise the narrower one-sided Tree.
+                    let view = self.mind_viewport.get();
+                    let w = nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
+                    let h = nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
+                    layout = MindMapLayout::Radial;
+                    if view.width > 0 && (w > view.width as i32 || h > view.height as i32) {
+                        let tree_nodes = layout_mind_tree(
+                            shown,
+                            &self.mind_collapsed,
+                            MindMapLayout::LeftToRight,
+                            self.mind_style,
+                        );
+                        let tw = tree_nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
+                        if tw <= view.width as i32 || tw < w {
+                            nodes = tree_nodes;
+                            layout = MindMapLayout::LeftToRight;
+                        }
+                    }
+                }
+                self.mind_effective_layout = layout;
+                let view = self.mind_viewport.get();
+                self.mind_layout_view = (view.width, view.height);
+                self.mind_nodes = nodes;
                 if self.mind_selected_idx >= self.mind_nodes.len() {
                     self.mind_selected_idx = 0;
                 }
@@ -1234,6 +1698,7 @@ impl App {
         self.nav_back_stack.clear();
         self.nav_forward_stack.clear();
         self.mind_collapsed.clear();
+        self.mind_focus.clear();
         self.mind_pan = (0, 0);
         self.graph_pan = (0.0, 0.0);
         self.graph_zoom = 1.0;
@@ -3418,14 +3883,24 @@ impl App {
                         self.status_msg = format!("Mind Map Layout → {}", self.mind_layout.label());
                     }
                     KeyCode::Char('c') => {
-                        self.mind_compact = !self.mind_compact;
+                        self.mind_style = self.mind_style.toggle();
                         self.mind_pan = (0, 0);
                         self.refresh_mindmap_and_graph();
-                        self.status_msg = if self.mind_compact {
-                            "Mind Map Style → Compact".to_string()
-                        } else {
-                            "Mind Map Style → Boxed".to_string()
-                        };
+                        self.status_msg = format!("Mind Map Style → {}", self.mind_style.label());
+                    }
+                    KeyCode::Char('z') => self.mind_focus_selected(),
+                    KeyCode::Char('Z') | KeyCode::Backspace => self.mind_unfocus(),
+                    KeyCode::Char('a') => self.mind_open_edit_dialog(MindEditKind::AddChild),
+                    KeyCode::Char('A') => self.mind_open_edit_dialog(MindEditKind::AddSibling),
+                    KeyCode::Char('r') => self.mind_open_edit_dialog(MindEditKind::Rename),
+                    KeyCode::Char('x') => self.mind_toggle_selected_task(),
+                    KeyCode::Char('o') => self.mind_follow_first_link(),
+                    KeyCode::Char('p') => {
+                        self.mind_inspector = !self.mind_inspector;
+                        self.status_msg = format!(
+                            "Mind Map Inspector → {}",
+                            if self.mind_inspector { "Shown" } else { "Hidden" }
+                        );
                     }
                     KeyCode::Char(' ') => {
                         if let Some(node) = self.mind_nodes.get(self.mind_selected_idx) {
@@ -5155,6 +5630,16 @@ impl App {
             return;
         }
         match action {
+            InputAction::MindAddChild(target) => {
+                self.mind_apply_insert(|md| mind_edit::insert_child(md, &target, val));
+            }
+            InputAction::MindAddSibling(target) => {
+                self.mind_apply_insert(|md| mind_edit::insert_sibling(md, &target, val));
+            }
+            InputAction::MindRename(target) => {
+                let line = target.source_line;
+                self.mind_apply_edit(|md| mind_edit::rename(md, &target, val), Some(line), None);
+            }
             InputAction::NewNote => {
                 let cleaned = val.trim_end_matches('/');
                 if cleaned.is_empty() {

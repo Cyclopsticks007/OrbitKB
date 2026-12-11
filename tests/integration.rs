@@ -93,7 +93,7 @@ fn end_to_end_vault_bases_mindmap_rename_and_tui_rendering() {
 
     // Exercise Radial/Tree + Compact Mind Map and Radial-Rings + #Tag Graph modes
     app.mind_mode = MindMapSubMode::HeadingTree;
-    app.mind_compact = true;
+    app.mind_style = orbit_kb::mindmap::MindStyle::Cards;
     app.mind_layout = orbit_kb::mindmap::MindMapLayout::LeftToRight;
     app.refresh_mindmap_and_graph();
     terminal.draw(|f| ui::draw(f, &app)).unwrap();

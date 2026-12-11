@@ -1,6 +1,33 @@
 pub mod canvas;
+pub mod edit;
 pub mod graph;
 pub mod tree;
+
+/// Visual style of the heading mind map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MindStyle {
+    /// Root card, color-filled main-branch pills on heavy trunks, and lightweight wrapped
+    /// text for deeper ideas — no boxes around every node.
+    Organic,
+    /// Classic one-box-per-node cards.
+    Cards,
+}
+
+impl MindStyle {
+    pub fn toggle(self) -> Self {
+        match self {
+            MindStyle::Organic => MindStyle::Cards,
+            MindStyle::Cards => MindStyle::Organic,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MindStyle::Organic => "Organic",
+            MindStyle::Cards => "Cards",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MindMapSubMode {
@@ -29,6 +56,8 @@ impl MindMapSubMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MindMapLayout {
+    /// Radial when the whole map fits the panel, otherwise a left-to-right Tree.
+    Auto,
     Radial,
     LeftToRight,
 }
@@ -36,13 +65,15 @@ pub enum MindMapLayout {
 impl MindMapLayout {
     pub fn toggle(self) -> Self {
         match self {
+            MindMapLayout::Auto => MindMapLayout::Radial,
             MindMapLayout::Radial => MindMapLayout::LeftToRight,
-            MindMapLayout::LeftToRight => MindMapLayout::Radial,
+            MindMapLayout::LeftToRight => MindMapLayout::Auto,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            MindMapLayout::Auto => "Auto",
             MindMapLayout::Radial => "Radial",
             MindMapLayout::LeftToRight => "Tree",
         }
