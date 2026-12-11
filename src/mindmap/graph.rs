@@ -278,7 +278,8 @@ impl KnowledgeGraph {
                     &edges,
                 )
             }
-            GraphLayoutMode::ForceDirected => layout_force_directed(
+            // The Link Map has its own renderer; global scope falls back to the force layout.
+            GraphLayoutMode::ForceDirected | GraphLayoutMode::LinkMap => layout_force_directed(
                 total_n,
                 center_idx,
                 opts.local_mode,

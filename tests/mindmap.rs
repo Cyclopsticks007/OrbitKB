@@ -225,3 +225,89 @@ fn mindmap_code_blocks_are_read_only() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wide_screens_get_roomy_labels_and_table_rows() {
+    let root = vault("roomy");
+    fs::write(
+        root.join("Home.md"),
+        "# Home\n\n## Find\n\n| Need | Open |\n|---|---|\n| Search notes by client, type, topic, or status | [[Plan]] |\n\n## Steps\n\n1. Copy the project template and replace every placeholder value in the copied notes.\n",
+    )
+    .unwrap();
+    let mut app = open_map(&root, "Home.md");
+    let screen = draw(&mut app, 244, 61);
+    assert_eq!(
+        app.mind_effective_density,
+        orbit_kb::mindmap::MindDensity::Roomy
+    );
+    let full = |label: &str| {
+        let node = app
+            .mind_nodes
+            .iter()
+            .find(|n| n.label == label)
+            .expect(label);
+        node.lines.join(" ")
+    };
+    // Long ideas wrap onto extra lines but keep every word.
+    assert_eq!(
+        full("Search notes by client, type, topic, or status → Plan"),
+        "Search notes by client, type, topic, or status → Plan"
+    );
+    assert!(
+        full(
+            "1. Copy the project template and replace every placeholder value in the copied notes."
+        )
+        .ends_with("copied notes.")
+    );
+    assert!(screen.contains("1. Copy the project template"), "{screen}");
+    assert!(
+        !screen.contains('…'),
+        "nothing is cut off on a wide screen:\n{screen}"
+    );
+
+    // Table rows are read-only in the map.
+    select(
+        &mut app,
+        "Search notes by client, type, topic, or status → Plan",
+    );
+    press(&mut app, KeyCode::Char('r'));
+    assert!(matches!(app.modal, ModalOverlay::None));
+    assert!(app.status_msg.contains("table"), "{}", app.status_msg);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn link_map_is_the_default_graph_and_travels_between_notes() {
+    let root = vault("links");
+    let mut app = open_map(&root, "Plan.md");
+    app.mind_mode = MindMapSubMode::KnowledgeGraph;
+    assert!(app.link_map_active());
+    let screen = draw(&mut app, 160, 40);
+    assert!(screen.contains("Link Map — Plan"), "{screen}");
+    assert!(screen.contains("Design Notes"), "{screen}");
+    assert!(screen.contains("1 out · 0 in"), "{screen}");
+
+    // Select the neighbour, travel there with Enter, come back with Backspace.
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.link_nodes[app.link_selected].label, "Design Notes");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.active_file.as_deref(), Some("Design Notes.md"));
+    assert_eq!(app.mind_mode, MindMapSubMode::KnowledgeGraph);
+    assert_eq!(app.tab, ActiveTab::MindMap);
+    let screen = draw(&mut app, 160, 40);
+    assert!(
+        screen.contains("0 out · 1 in"),
+        "Design Notes is linked from Plan:\n{screen}"
+    );
+    press(&mut app, KeyCode::Backspace);
+    assert_eq!(app.active_file.as_deref(), Some("Plan.md"));
+    assert_eq!(app.tab, ActiveTab::MindMap);
+
+    // `L` cycles to the scatter graph and back.
+    press(&mut app, KeyCode::Char('L'));
+    assert!(!app.link_map_active());
+    press(&mut app, KeyCode::Char('L'));
+    press(&mut app, KeyCode::Char('L'));
+    assert!(app.link_map_active());
+    let _ = fs::remove_dir_all(&root);
+}

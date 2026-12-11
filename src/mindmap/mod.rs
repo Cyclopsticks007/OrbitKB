@@ -1,5 +1,6 @@
 pub mod canvas;
 pub mod edit;
+pub mod linkmap;
 pub mod graph;
 pub mod tree;
 
@@ -27,6 +28,14 @@ impl MindStyle {
             MindStyle::Cards => "Cards",
         }
     }
+}
+
+/// How much room labels get: the map picks the roomiest density that fits the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MindDensity {
+    Roomy,
+    Normal,
+    Compact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +91,8 @@ impl MindMapLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphLayoutMode {
+    /// The note's neighbourhood as a mind map: backlinks left, links right, next hops unfold.
+    LinkMap,
     ForceDirected,
     RadialRings,
 }
@@ -89,13 +100,15 @@ pub enum GraphLayoutMode {
 impl GraphLayoutMode {
     pub fn toggle(self) -> Self {
         match self {
+            GraphLayoutMode::LinkMap => GraphLayoutMode::ForceDirected,
             GraphLayoutMode::ForceDirected => GraphLayoutMode::RadialRings,
-            GraphLayoutMode::RadialRings => GraphLayoutMode::ForceDirected,
+            GraphLayoutMode::RadialRings => GraphLayoutMode::LinkMap,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            GraphLayoutMode::LinkMap => "Link Map",
             GraphLayoutMode::ForceDirected => "Force",
             GraphLayoutMode::RadialRings => "Radial",
         }

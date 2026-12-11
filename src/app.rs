@@ -22,8 +22,11 @@ use crate::markdown::{
 use crate::mindmap::canvas::CanvasDoc;
 use crate::mindmap::graph::{GraphOptions, KnowledgeGraph};
 use crate::mindmap::edit::{self as mind_edit, EditTarget};
-use crate::mindmap::tree::{PositionedMindNode, build_note_mind_tree, layout_mind_tree};
-use crate::mindmap::{GraphLayoutMode, MindMapLayout, MindMapSubMode, MindStyle};
+use crate::mindmap::linkmap::{LinkMap, build_link_map};
+use crate::mindmap::tree::{
+    MindSide, PositionedMindNode, build_note_mind_tree, layout_mind_tree_fit, next_fold_to_fit,
+};
+use crate::mindmap::{GraphLayoutMode, MindDensity, MindMapLayout, MindMapSubMode, MindStyle};
 use crate::seed::{VaultTemplate, create_orbit_vault, import_vault_into_orbit};
 use crate::theme::{IconSet, Theme};
 use crate::todo::{TodoActivityEntry, TodoDoc, TodoFilter, TodoItem};
@@ -364,6 +367,7 @@ pub enum ClickTarget {
     SwitchMindMode(MindMapSubMode),
     SelectMindNode(usize),
     SelectGraphNode(usize),
+    SelectLinkNode(usize),
     SelectCanvasNode(usize),
     EditorPosition {
         row: usize,
@@ -613,6 +617,8 @@ pub struct App {
     pub mind_inspector: bool,
     /// Layout actually used for the current map (resolves `Auto`).
     pub mind_effective_layout: MindMapLayout,
+    /// Label density the current layout settled on (roomiest that fits).
+    pub mind_effective_density: MindDensity,
     /// Panel size the current layout was computed for.
     pub mind_layout_view: (u16, u16),
     /// Map panel geometry from the last frame (used for auto-fit and the minimap).
@@ -636,6 +642,17 @@ pub struct App {
     pub graph_selected_idx: usize,
     pub graph_zoom: f64,
     pub graph_pan: (f64, f64),
+    /// Link Map (the graph's default local view): the neighbourhood as a mind map.
+    pub link_map: Option<LinkMap>,
+    pub link_nodes: Vec<PositionedMindNode>,
+    pub link_collapsed: HashSet<usize>,
+    pub link_selected: usize,
+    pub link_pan: (i32, i32),
+    pub link_viewport: std::cell::Cell<MindViewport>,
+    pub link_layout_view: (u16, u16),
+    pub link_autofit_pending: bool,
+    /// Note the link map was last built around (re-centering resets folds and selection).
+    pub link_center: Option<String>,
 
     pub selected_canvas_idx: usize,
     pub active_canvas: Option<(String, CanvasDoc)>,
@@ -713,6 +730,7 @@ impl App {
             mind_focus_trail: Vec::new(),
             mind_inspector: true,
             mind_effective_layout: MindMapLayout::Radial,
+            mind_effective_density: MindDensity::Normal,
             mind_layout_view: (0, 0),
             mind_viewport: std::cell::Cell::new(MindViewport::default()),
             mind_autofit_pending: true,
@@ -724,7 +742,7 @@ impl App {
             graph: None,
             graph_local_mode: true,
             graph_hops: 2,
-            graph_layout: GraphLayoutMode::ForceDirected,
+            graph_layout: GraphLayoutMode::LinkMap,
             graph_show_orphans: true,
             graph_show_tags: false,
             graph_filter: String::new(),
@@ -732,6 +750,15 @@ impl App {
             graph_selected_idx: 0,
             graph_zoom: 1.0,
             graph_pan: (0.0, 0.0),
+            link_map: None,
+            link_nodes: Vec::new(),
+            link_collapsed: HashSet::new(),
+            link_selected: 0,
+            link_pan: (0, 0),
+            link_viewport: std::cell::Cell::new(MindViewport::default()),
+            link_layout_view: (0, 0),
+            link_autofit_pending: true,
+            link_center: None,
             selected_canvas_idx: 0,
             active_canvas: None,
             canvas_selected_node: 0,
@@ -1160,22 +1187,40 @@ impl App {
         }
     }
 
-    /// Called after every frame: lets the heading mind map react to the panel size it got.
+    /// Called after every frame: lets the mind map views react to the panel size they got.
     pub fn after_draw(&mut self) {
-        let view = self.mind_viewport.get();
-        if self.tab != ActiveTab::MindMap
-            || self.mind_mode != MindMapSubMode::HeadingTree
-            || view.width == 0
-        {
+        if self.tab != ActiveTab::MindMap {
             return;
         }
-        // Re-resolve the Auto layout when the panel size changed (first frame, resize).
-        if self.mind_layout == MindMapLayout::Auto && self.mind_layout_view != (view.width, view.height) {
-            self.refresh_mindmap_and_graph();
-        }
-        if self.mind_autofit_pending {
-            self.mind_autofit_pending = false;
-            self.mind_autofit();
+        match self.mind_mode {
+            MindMapSubMode::HeadingTree => {
+                let view = self.mind_viewport.get();
+                if view.width == 0 {
+                    return;
+                }
+                // Re-fit when the panel size changed (first frame, terminal resize).
+                if self.mind_layout_view != (view.width, view.height) {
+                    self.refresh_mindmap();
+                }
+                if self.mind_autofit_pending {
+                    self.mind_autofit_pending = false;
+                    self.mind_autofit();
+                }
+            }
+            MindMapSubMode::KnowledgeGraph if self.link_map_active() => {
+                let view = self.link_viewport.get();
+                if view.width == 0 {
+                    return;
+                }
+                if self.link_layout_view != (view.width, view.height) {
+                    self.relayout_link_map();
+                }
+                if self.link_autofit_pending {
+                    self.link_autofit_pending = false;
+                    self.link_autofit();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1189,47 +1234,12 @@ impl App {
         }
         let mut folded = 0usize;
         for _ in 0..256 {
-            let nodes = &self.mind_nodes;
-            let Some(root) = nodes.iter().find(|n| n.depth == 0) else {
-                break;
-            };
-            let max_x = nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
-            let max_y = nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
-            let too_wide = max_x > vw;
-            if !too_wide && max_y <= vh {
-                break;
-            }
-            let by_id: std::collections::HashMap<usize, &PositionedMindNode> =
-                nodes.iter().map(|n| (n.id, n)).collect();
-            let center = root.x + root.width as i32 / 2;
-            let candidate = if too_wide {
-                // The idea sticking out furthest; fold its parent.
-                nodes
-                    .iter()
-                    .filter(|n| n.depth >= 2)
-                    .max_by_key(|n| {
-                        let reach = if n.side == crate::mindmap::tree::MindSide::Left {
-                            center - n.x
-                        } else {
-                            n.x + n.width as i32 - center
-                        };
-                        (reach, n.depth)
-                    })
-                    .and_then(|n| n.parent_id)
-            } else {
-                // Too tall: the deepest branch with the most visible ideas.
-                nodes
-                    .iter()
-                    .filter(|n| n.depth >= 1 && !n.children_ids.is_empty())
-                    .max_by_key(|n| (n.depth, n.children_ids.len()))
-                    .map(|n| n.id)
-            };
-            let Some(id) = candidate.filter(|id| by_id.get(id).is_some_and(|n| n.depth >= 1)) else {
+            let Some(Some(id)) = next_fold_to_fit(&self.mind_nodes, vw, vh) else {
                 break;
             };
             self.mind_collapsed.insert(id);
             folded += 1;
-            self.refresh_mindmap_and_graph();
+            self.refresh_mindmap();
         }
         if folded > 0 {
             self.mind_selected_idx = self.mind_nodes.iter().position(|n| n.depth == 0).unwrap_or(0);
@@ -1239,6 +1249,218 @@ impl App {
                 if folded == 1 { "" } else { "es" }
             );
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Link Map: the graph's neighbourhood view
+    // ------------------------------------------------------------------------
+
+    /// The Link Map replaces the scatter graph in the local scope.
+    pub fn link_map_active(&self) -> bool {
+        self.graph_layout == GraphLayoutMode::LinkMap && self.graph_local_mode
+    }
+
+    /// Rebuild the link map around the active file (keeps folds while the center is unchanged).
+    pub fn refresh_link_map(&mut self) {
+        let Some(center) = self.active_file.clone() else {
+            self.link_map = None;
+            self.link_nodes.clear();
+            return;
+        };
+        if self.link_center.as_deref() != Some(center.as_str()) {
+            self.link_collapsed.clear();
+            self.link_selected = 0;
+            self.link_pan = (0, 0);
+            self.link_autofit_pending = true;
+            self.link_center = Some(center.clone());
+        }
+        self.link_map = build_link_map(&self.vault, &center, self.graph_hops, &self.graph_filter);
+        self.relayout_link_map();
+    }
+
+    /// Force the next refresh to start the link map fresh (new hops / filter change the ids).
+    fn reset_link_map(&mut self) {
+        self.link_center = None;
+    }
+
+    pub fn relayout_link_map(&mut self) {
+        let Some(map) = &self.link_map else {
+            self.link_nodes.clear();
+            return;
+        };
+        let view = self.link_viewport.get();
+        let (mut nodes, _, _) = layout_mind_tree_fit(
+            &map.tree,
+            &self.link_collapsed,
+            MindMapLayout::Radial,
+            self.mind_style,
+            (view.width, view.height),
+        );
+        for n in &mut nodes {
+            if let Some(info) = map.info.get(&n.id) {
+                n.branch_idx = info.color_group;
+            }
+        }
+        self.link_nodes = nodes;
+        self.link_layout_view = (view.width, view.height);
+        if self.link_selected >= self.link_nodes.len() {
+            self.link_selected = 0;
+        }
+    }
+
+    pub fn link_autofit(&mut self) {
+        let view = self.link_viewport.get();
+        let (vw, vh) = (view.width as i32, view.height as i32);
+        if vw == 0 || !self.link_collapsed.is_empty() {
+            return;
+        }
+        let mut folded = 0usize;
+        for _ in 0..256 {
+            let Some(Some(id)) = next_fold_to_fit(&self.link_nodes, vw, vh) else {
+                break;
+            };
+            self.link_collapsed.insert(id);
+            folded += 1;
+            self.relayout_link_map();
+        }
+        if folded > 0 {
+            self.status_msg = format!(
+                "Link Map: folded {} branch{} to fit — Space unfolds · e expands all",
+                folded,
+                if folded == 1 { "" } else { "es" }
+            );
+        }
+    }
+
+    /// Vault path behind a link map node (`None` for folder groups).
+    pub fn link_node_path(&self, idx: usize) -> Option<String> {
+        let node = self.link_nodes.get(idx)?;
+        self.link_map.as_ref()?.info.get(&node.id)?.rel_path.clone()
+    }
+
+    /// Re-center the link map on the selected note (`Enter` / double-click). Other files open.
+    pub fn link_travel(&mut self, idx: usize) {
+        let Some(node) = self.link_nodes.get(idx).cloned() else {
+            return;
+        };
+        let Some(rel) = self.link_node_path(idx) else {
+            // Folder group: toggle it instead.
+            self.link_toggle_fold(idx);
+            return;
+        };
+        if node.depth == 0 {
+            self.open_file_and_switch_tab(&rel, true);
+        } else if self.vault.notes.contains_key(&rel) {
+            self.load_file(&rel, true);
+            self.status_msg = format!("Link Map → {}  (⌫ back · o open note)", node.label.trim_start_matches(['⇄', '↩', ' ']));
+        } else {
+            self.open_file_and_switch_tab(&rel, true);
+        }
+    }
+
+    fn link_toggle_fold(&mut self, idx: usize) {
+        if let Some(node) = self.link_nodes.get(idx) {
+            if node.has_children {
+                let id = node.id;
+                if !self.link_collapsed.remove(&id) {
+                    self.link_collapsed.insert(id);
+                }
+                self.relayout_link_map();
+                if let Some(pos) = self.link_nodes.iter().position(|n| n.id == id) {
+                    self.link_selected = pos;
+                }
+            }
+        }
+    }
+
+    /// Go back to the previous note while staying in the current view.
+    pub fn navigate_back_in_place(&mut self) {
+        if let Some(prev) = self.nav_back_stack.pop() {
+            if let Some(cur) = &self.active_file {
+                self.nav_forward_stack.push(cur.clone());
+            }
+            self.load_file(&prev, false);
+        } else {
+            self.status_msg = "No earlier note in history.".to_string();
+        }
+    }
+
+    /// Keys for the Link Map; returns false to let the shared graph keys handle the rest.
+    fn handle_link_map_key(&mut self, key: KeyEvent) -> bool {
+        let len = self.link_nodes.len();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                if len > 0 {
+                    self.link_selected = (self.link_selected + 1) % len;
+                    self.link_pan = (0, 0);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                if len > 0 {
+                    self.link_selected = (self.link_selected + len - 1) % len;
+                    self.link_pan = (0, 0);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left => match map_step(&self.link_nodes, self.link_selected, false) {
+                Some(i) => {
+                    self.link_selected = i;
+                    self.link_pan = (0, 0);
+                }
+                None => self.link_pan.0 -= 6,
+            },
+            KeyCode::Char('l') | KeyCode::Right => match map_step(&self.link_nodes, self.link_selected, true) {
+                Some(i) => {
+                    self.link_selected = i;
+                    self.link_pan = (0, 0);
+                }
+                None => self.link_pan.0 += 6,
+            },
+            KeyCode::Char('H') => self.link_pan.0 -= 8,
+            KeyCode::Char('J') => self.link_pan.1 += 3,
+            KeyCode::Char('K') => self.link_pan.1 -= 3,
+            KeyCode::Char('0') => self.link_pan = (0, 0),
+            KeyCode::Char(' ') => self.link_toggle_fold(self.link_selected),
+            KeyCode::Char('e') => {
+                if !self.link_collapsed.is_empty() {
+                    self.link_collapsed.clear();
+                    self.status_msg = "Link Map: expanded all branches".to_string();
+                } else if let Some(map) = &self.link_map {
+                    let mut ids = Vec::new();
+                    map.tree.collect_branch_ids(&mut ids);
+                    // Fold each neighbour (keep folder groups open so every neighbour shows).
+                    for id in ids {
+                        if map.info.get(&id).is_some_and(|i| i.rel_path.is_some()) {
+                            self.link_collapsed.insert(id);
+                        }
+                    }
+                    self.status_msg = "Link Map: folded every neighbour".to_string();
+                }
+                self.link_pan = (0, 0);
+                self.relayout_link_map();
+            }
+            KeyCode::Enter => self.link_travel(self.link_selected),
+            KeyCode::Char('o') => {
+                if let Some(rel) = self.link_node_path(self.link_selected) {
+                    self.open_file_and_switch_tab(&rel, true);
+                }
+            }
+            KeyCode::Backspace => self.navigate_back_in_place(),
+            KeyCode::Char('c') => {
+                self.mind_style = self.mind_style.toggle();
+                self.refresh_mindmap();
+                self.relayout_link_map();
+                self.status_msg = format!("Map Style → {}", self.mind_style.label());
+            }
+            KeyCode::Char('p') => {
+                self.mind_inspector = !self.mind_inspector;
+                self.status_msg = format!(
+                    "Inspector → {}",
+                    if self.mind_inspector { "Shown" } else { "Hidden" }
+                );
+            }
+            _ => return false,
+        }
+        true
     }
 
     // ------------------------------------------------------------------------
@@ -1307,6 +1529,12 @@ impl App {
         let Some(node) = self.mind_selected() else {
             return;
         };
+        if node.kind == crate::mindmap::tree::MindNodeKind::Row {
+            self.status_msg =
+                "Table rows are read-only in the map — edit the table in the note ([e] in 2 Note)."
+                    .to_string();
+            return;
+        }
         if !node.editable {
             self.status_msg =
                 "This map comes from a ```mindmap block — edit the block in the note ([e] in 2 Note)."
@@ -1538,6 +1766,12 @@ impl App {
     }
 
     pub fn refresh_mindmap_and_graph(&mut self) {
+        self.refresh_mindmap();
+        self.refresh_graph();
+    }
+
+    /// Rebuild and lay out the heading mind map for the active note.
+    pub fn refresh_mindmap(&mut self) {
         if let Some(rel) = &self.active_file {
             if let Some(note) = self.vault.notes.get(rel) {
                 let tree = build_note_mind_tree(
@@ -1568,28 +1802,16 @@ impl App {
                     .last()
                     .and_then(|&id| tree.find(id))
                     .unwrap_or(&tree);
-                let mut layout = self.mind_layout;
-                let mut nodes = layout_mind_tree(shown, &self.mind_collapsed, layout, self.mind_style);
-                if layout == MindMapLayout::Auto {
-                    // Radial when it fits the panel, otherwise the narrower one-sided Tree.
-                    let view = self.mind_viewport.get();
-                    let w = nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
-                    let h = nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
-                    layout = MindMapLayout::Radial;
-                    if view.width > 0 && (w > view.width as i32 || h > view.height as i32) {
-                        let tree_nodes = layout_mind_tree(
-                            shown,
-                            &self.mind_collapsed,
-                            MindMapLayout::LeftToRight,
-                            self.mind_style,
-                        );
-                        let tw = tree_nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
-                        if tw <= view.width as i32 || tw < w {
-                            nodes = tree_nodes;
-                            layout = MindMapLayout::LeftToRight;
-                        }
-                    }
-                }
+                // The roomiest layout and label density that fits the panel.
+                let view = self.mind_viewport.get();
+                let (nodes, layout, density) = layout_mind_tree_fit(
+                    shown,
+                    &self.mind_collapsed,
+                    self.mind_layout,
+                    self.mind_style,
+                    (view.width, view.height),
+                );
+                self.mind_effective_density = density;
                 self.mind_effective_layout = layout;
                 let view = self.mind_viewport.get();
                 self.mind_layout_view = (view.width, view.height);
@@ -1599,6 +1821,10 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Rebuild the wikilink graph and the Link Map around the active note.
+    pub fn refresh_graph(&mut self) {
         let opts = GraphOptions {
             local_mode: self.graph_local_mode,
             max_hops: self.graph_hops,
@@ -1618,6 +1844,7 @@ impl App {
             self.graph_selected_idx = 0;
         }
         self.graph = Some(g);
+        self.refresh_link_map();
     }
 
     pub fn open_vault_picker(&mut self, is_first_run: bool) {
@@ -2218,18 +2445,21 @@ impl App {
                 KeyCode::Esc => {
                     self.graph_filtering = false;
                     self.graph_filter.clear();
-                    self.refresh_mindmap_and_graph();
+                    self.reset_link_map();
+                    self.refresh_graph();
                 }
                 KeyCode::Enter => {
                     self.graph_filtering = false;
                 }
                 KeyCode::Backspace => {
                     self.graph_filter.pop();
-                    self.refresh_mindmap_and_graph();
+                    self.reset_link_map();
+                    self.refresh_graph();
                 }
                 KeyCode::Char(c) => {
                     self.graph_filter.push(c);
-                    self.refresh_mindmap_and_graph();
+                    self.reset_link_map();
+                    self.refresh_graph();
                 }
                 _ => {}
             }
@@ -2341,7 +2571,11 @@ impl App {
                 return;
             }
             KeyCode::Left if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.navigate_back();
+                if self.tab == ActiveTab::MindMap {
+                    self.navigate_back_in_place();
+                } else {
+                    self.navigate_back();
+                }
                 return;
             }
             KeyCode::Right if key.modifiers.contains(KeyModifiers::ALT) => {
@@ -2458,6 +2692,7 @@ impl App {
                 }
                 ActiveTab::MindMap => match self.mind_mode {
                     MindMapSubMode::HeadingTree => self.mind_pan.1 += 2,
+                    MindMapSubMode::KnowledgeGraph if self.link_map_active() => self.link_pan.1 += 2,
                     MindMapSubMode::KnowledgeGraph => {
                         self.graph_zoom = (self.graph_zoom * 0.9).max(0.25);
                     }
@@ -2490,6 +2725,9 @@ impl App {
                 }
                 ActiveTab::MindMap => match self.mind_mode {
                     MindMapSubMode::HeadingTree => self.mind_pan.1 = (self.mind_pan.1 - 2).max(0),
+                    MindMapSubMode::KnowledgeGraph if self.link_map_active() => {
+                        self.link_pan.1 = (self.link_pan.1 - 2).max(0)
+                    }
                     MindMapSubMode::KnowledgeGraph => {
                         self.graph_zoom = (self.graph_zoom * 1.1).min(4.0);
                     }
@@ -2642,6 +2880,13 @@ impl App {
                         self.note_scroll = node.source_line as u16;
                         self.tab = ActiveTab::Note;
                     }
+                }
+            }
+            ClickTarget::SelectLinkNode(idx) => {
+                let already = self.link_selected == idx;
+                self.link_selected = idx;
+                if already {
+                    self.link_travel(idx);
                 }
             }
             ClickTarget::SelectGraphNode(idx) => {
@@ -3807,70 +4052,22 @@ impl App {
                         }
                     }
                     KeyCode::Char('h') | KeyCode::Left => {
-                        // Smart directional navigation: follow parent or leftward child!
-                        if let Some(sel) = self.mind_nodes.get(self.mind_selected_idx).cloned() {
-                            if sel.side == crate::mindmap::tree::MindSide::Left {
-                                if let Some(&first_child) = sel.children_ids.first() {
-                                    if let Some(pos) =
-                                        self.mind_nodes.iter().position(|n| n.id == first_child)
-                                    {
-                                        self.mind_selected_idx = pos;
-                                        self.mind_pan = (0, 0);
-                                        return;
-                                    }
-                                }
-                            } else if sel.side == crate::mindmap::tree::MindSide::Center {
-                                if let Some(pos) = self.mind_nodes.iter().position(|n| {
-                                    n.parent_id == Some(sel.id)
-                                        && n.side == crate::mindmap::tree::MindSide::Left
-                                }) {
-                                    self.mind_selected_idx = pos;
-                                    self.mind_pan = (0, 0);
-                                    return;
-                                }
-                            } else if let Some(pid) = sel.parent_id {
-                                if let Some(pos) = self.mind_nodes.iter().position(|n| n.id == pid)
-                                {
-                                    self.mind_selected_idx = pos;
-                                    self.mind_pan = (0, 0);
-                                    return;
-                                }
+                        match map_step(&self.mind_nodes, self.mind_selected_idx, false) {
+                            Some(i) => {
+                                self.mind_selected_idx = i;
+                                self.mind_pan = (0, 0);
                             }
+                            None => self.mind_pan.0 -= 6,
                         }
-                        self.mind_pan.0 -= 6;
                     }
                     KeyCode::Char('l') | KeyCode::Right => {
-                        if let Some(sel) = self.mind_nodes.get(self.mind_selected_idx).cloned() {
-                            if sel.side == crate::mindmap::tree::MindSide::Left {
-                                if let Some(pid) = sel.parent_id {
-                                    if let Some(pos) =
-                                        self.mind_nodes.iter().position(|n| n.id == pid)
-                                    {
-                                        self.mind_selected_idx = pos;
-                                        self.mind_pan = (0, 0);
-                                        return;
-                                    }
-                                }
-                            } else if sel.side == crate::mindmap::tree::MindSide::Center {
-                                if let Some(pos) = self.mind_nodes.iter().position(|n| {
-                                    n.parent_id == Some(sel.id)
-                                        && n.side != crate::mindmap::tree::MindSide::Left
-                                }) {
-                                    self.mind_selected_idx = pos;
-                                    self.mind_pan = (0, 0);
-                                    return;
-                                }
-                            } else if let Some(&first_child) = sel.children_ids.first() {
-                                if let Some(pos) =
-                                    self.mind_nodes.iter().position(|n| n.id == first_child)
-                                {
-                                    self.mind_selected_idx = pos;
-                                    self.mind_pan = (0, 0);
-                                    return;
-                                }
+                        match map_step(&self.mind_nodes, self.mind_selected_idx, true) {
+                            Some(i) => {
+                                self.mind_selected_idx = i;
+                                self.mind_pan = (0, 0);
                             }
+                            None => self.mind_pan.0 += 6,
                         }
-                        self.mind_pan.0 += 6;
                     }
                     KeyCode::Char('H') => self.mind_pan.0 -= 8,
                     KeyCode::Char('J') => self.mind_pan.1 += 3,
@@ -3909,7 +4106,7 @@ impl App {
                                 if !self.mind_collapsed.remove(&id) {
                                     self.mind_collapsed.insert(id);
                                 }
-                                self.refresh_mindmap_and_graph();
+                                self.refresh_mindmap();
                             }
                         }
                     }
@@ -3956,6 +4153,9 @@ impl App {
                 }
             }
             MindMapSubMode::KnowledgeGraph => {
+                if self.link_map_active() && self.handle_link_map_key(key) {
+                    return;
+                }
                 let len = self.graph.as_ref().map(|g| g.nodes.len()).unwrap_or(0);
                 match key.code {
                     KeyCode::Tab | KeyCode::Char('j') | KeyCode::Down => {
@@ -3984,7 +4184,11 @@ impl App {
                         self.graph_layout = self.graph_layout.toggle();
                         self.graph_pan = (0.0, 0.0);
                         self.graph_zoom = 1.0;
-                        self.refresh_mindmap_and_graph();
+                        if self.graph_layout == GraphLayoutMode::LinkMap {
+                            self.graph_local_mode = true;
+                        }
+                        self.reset_link_map();
+                        self.refresh_graph();
                         self.status_msg = format!("Graph Layout → {}", self.graph_layout.label());
                     }
                     KeyCode::Char('O') => {
@@ -4006,13 +4210,15 @@ impl App {
                     KeyCode::Char(']') => {
                         self.graph_hops = (self.graph_hops + 1).min(4);
                         self.graph_local_mode = true;
-                        self.refresh_mindmap_and_graph();
+                        self.reset_link_map();
+                        self.refresh_graph();
                         self.status_msg = format!("Local Graph Depth → {} hops", self.graph_hops);
                     }
                     KeyCode::Char('[') => {
                         self.graph_hops = self.graph_hops.saturating_sub(1).max(1);
                         self.graph_local_mode = true;
-                        self.refresh_mindmap_and_graph();
+                        self.reset_link_map();
+                        self.refresh_graph();
                         self.status_msg = format!("Local Graph Depth → {} hop(s)", self.graph_hops);
                     }
                     KeyCode::Char('f') => {
@@ -4024,7 +4230,8 @@ impl App {
                     KeyCode::Esc => {
                         if !self.graph_filter.is_empty() {
                             self.graph_filter.clear();
-                            self.refresh_mindmap_and_graph();
+                            self.reset_link_map();
+                            self.refresh_graph();
                             self.status_msg = "Cleared graph filter.".to_string();
                         }
                     }
@@ -6332,5 +6539,27 @@ views:
         hits.sort_by(|a, b| b.score.cmp(&a.score));
         hits.truncate(40);
         hits
+    }
+}
+
+/// Spatial step through a laid-out map: right/left moves toward or away from the center
+/// depending on the node's side (into children on its own side, back to the parent otherwise).
+pub fn map_step(nodes: &[PositionedMindNode], sel: usize, rightward: bool) -> Option<usize> {
+    let node = nodes.get(sel)?;
+    let pos_of = |id: usize| nodes.iter().position(|n| n.id == id);
+    let outward = match node.side {
+        MindSide::Center => {
+            let want_left = !rightward;
+            return nodes.iter().position(|n| {
+                n.parent_id == Some(node.id) && (n.side == MindSide::Left) == want_left
+            });
+        }
+        MindSide::Left => !rightward,
+        MindSide::Right => rightward,
+    };
+    if outward {
+        node.children_ids.first().and_then(|&c| pos_of(c))
+    } else {
+        node.parent_id.and_then(pos_of)
     }
 }

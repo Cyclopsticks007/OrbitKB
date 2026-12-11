@@ -41,16 +41,19 @@ Point `orbit-kb` directly at any existing Obsidian vault or folder of Markdown f
 ### 3-in-1 Visual Suite (`4 Mind Map`, press `m` to cycle)
 1. **Heading Mind Map — a live, editable map of any note**:
    - **Organic style**: the note as a center card, color-filled main branches on heavy trunks, and lightweight wrapped text for deeper ideas — nothing is cut off. Classic boxed **Cards** style with `c`.
+   - **Uses your whole screen**: labels get as much room as the panel allows (roomy on a wide terminal, tighter on a laptop), wrapped ideas are spaced apart so each one reads clearly, and the map re-fits when you resize.
    - **Auto layout** (`L` cycles Auto → Radial → Tree): balanced Radial when the note fits, a one-sided Tree when it doesn't, and **auto-fit folding** of the outermost branches on open (`⊕12` badges; `Space` unfolds, `e` expands all).
+   - **Tables and numbered steps are ideas too**: each table row becomes a branch (`Need → Open`, read-only), and numbered lists keep their step numbers.
    - **Edit from the map** — changes are written straight back into the Markdown: `a` add idea (bullet under a heading, nested bullet under a bullet, sub-heading where the section already has them), `A` add sibling, `r` rename (keeps `[[links]]`, checkboxes and heading levels), `x` tick task.
    - Nested bullet outlines become real branches; headings show **task progress** (`☑3/5`).
    - **Inspector panel** (`p`): the selected idea's notes, task progress bar, clickable `[[links]]`, and an **overview minimap** with the visible region shaded when the map is larger than the screen.
    - **Focus mode** (`z` / `Backspace`) re-centers the map on one branch; **`o` dives into the mind map of a linked note** (`Alt+←` to come back); `Enter` / double-click jumps to the heading in your note.
    - Also renders explicit ```` ```mindmap ```` indented code blocks (read-only).
-2. **`[[Wikilink]]` Knowledge Graph**:
-   - Auto-fitting viewport with aspect-ratio-aware **Force-Directed** layout and **Concentric Radial Rings** layout (`L`).
+2. **`[[Wikilink]]` Knowledge Graph — with the Link Map**:
+   - **Link Map** (the default local view): your note in the center, **backlinks on the left**, **links on the right** — grouped into colored folder branches when there are many — and each neighbour's own links one level further out (`[` / `]` sets 1–4 hops). `⇄` marks two-way links, `↩` notes that link back. Every name is readable; nothing piles up.
+   - **Travel your vault**: `Enter` (or double-click) re-centers the map on that note, `Backspace` goes back, `o` opens it; `Space` / `e` fold branches; the inspector shows the note's folder, link counts, tags and a preview. Busy maps auto-fold their outermost branches to fit.
+   - `L` cycles **Link Map → Force-Directed → Radial Rings**; `g` switches to the whole vault. The scatter layouts draw a tidy **link skeleton** (each note's first connection) and reveal every link of the selected note, with **collision-free, padded labels**.
    - **Obsidian focus dimming**: selecting a node brightly highlights its direct outgoing & incoming connections and 1-hop neighbors while dimming unrelated nodes.
-   - **Collision-free label placement**: priority-sorted labels never overwrite each other.
    - Full interactive controls: Local (`1`–`4` hops via `[` / `]`) vs Global (`g`), `#tag` nodes (`#`), orphan note toggle (`O`), live filter (`f` supporting text, `#tag`, and `path:folder`), folder color groups, clickable nodes, and clickable outgoing/backlink inspector links.
 3. **Obsidian `.canvas` Spatial Board**:
    - Full JSON Canvas 1.0 `.canvas` reader & editor rendered with **crisp Unicode box-drawn cards** (honoring Obsidian color codes `1`–`6`), card type icons (`▤` text, `◈` file, `⌘` link), title dividers, and cleanly clipped word-wrapped preview text.
@@ -271,7 +274,9 @@ You can also check or update manually anytime:
 | **Heading Map** | `L` / `c` / `d` | Cycle Auto/Radial/Tree · Organic/Cards style · Include/Hide bullets & tasks |
 | **Heading Map** | `Space` / `e` / `Enter` | Fold/unfold branch · Fold/expand all · Jump to heading in note |
 | **Heading Map** | `h`/`j`/`k`/`l` · `H`/`J`/`K` · `0` | Navigate nodes · Pan canvas · Re-center |
-| **Knowledge Graph** | `g` / `L` / `[` / `]` | Toggle Local/Global · Force/Radial layout · Adjust Local hop depth (`1–4`) |
+| **Link Map** | `Enter` / `Backspace` / `o` | Travel to the selected note (re-center) · Go back · Open the note |
+| **Link Map** | `h`/`j`/`k`/`l` · `Space` / `e` · `p` | Navigate · Fold branch / fold-expand all · Toggle inspector |
+| **Knowledge Graph** | `g` / `L` / `[` / `]` | Toggle Local/Global · Cycle Link Map/Force/Radial · Adjust hop depth (`1–4`) |
 | **Knowledge Graph** | `#` / `O` / `f` / `Esc` | Toggle `#tag` nodes · Toggle orphans · Live filter · Clear filter |
 | **Knowledge Graph** | `Tab` / `Enter` / `o` / `+/-` / `0` | Select node · Re-center graph · Open note · Zoom · Auto-fit |
 | **Obsidian `.canvas`** | `[` / `]` / `Tab` / `Enter` | Switch `.canvas` file · Select card · Open linked note |

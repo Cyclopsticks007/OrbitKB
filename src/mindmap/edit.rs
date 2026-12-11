@@ -160,6 +160,7 @@ pub fn insert_child(markdown: &str, t: &EditTarget, text: &str) -> Option<Insert
                 doc.insert(after, bullet_text("", "- ", false, text), false)
             }
         }
+        MindNodeKind::Row => return None,
         MindNodeKind::Bullet | MindNodeKind::Task(_) | MindNodeKind::Link => {
             let src = doc.get(t.source_line)?.to_string();
             let (ws, _, checkbox) = list_prefix(&src)?;
@@ -193,6 +194,7 @@ pub fn insert_sibling(markdown: &str, t: &EditTarget, text: &str) -> Option<Inse
                 line,
             })
         }
+        MindNodeKind::Row => None,
         MindNodeKind::Bullet | MindNodeKind::Task(_) | MindNodeKind::Link => {
             let mut doc = Lines::parse(markdown);
             let src = doc.get(t.source_line)?.to_string();

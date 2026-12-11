@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
 use crate::markdown::{DocBlock, parse_markdown_document};
-use crate::mindmap::{MindMapLayout, MindStyle};
+use crate::mindmap::{MindDensity, MindMapLayout, MindStyle};
 
 /// Cap on direct bullet/task children per node so huge lists stay readable.
 const MAX_LIST_CHILDREN: usize = 24;
@@ -28,6 +28,8 @@ pub struct MindTreeNode {
     pub tasks_total: usize,
     /// False when the tree came from a ```mindmap block, whose lines can't be edited in place.
     pub editable: bool,
+    /// Forces a top-level branch onto one side of a radial map (link map: backlinks left).
+    pub side_hint: Option<MindSide>,
     pub children: Vec<MindTreeNode>,
 }
 
@@ -92,6 +94,8 @@ pub enum MindNodeKind {
     Bullet,
     Task(bool),
     Link,
+    /// A row of a Markdown table (read-only in the map).
+    Row,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,20 +262,46 @@ pub fn build_note_mind_tree(
             }
             DocBlock::Bullet {
                 indent,
+                ordered_num,
                 raw_text,
                 line,
                 ..
             } if include_bullets_and_links => {
+                // Numbered steps keep their number so the order stays visible on the map.
+                let label = match ordered_num {
+                    Some(n) => format!("{}. {}", n, clean_inline_markup(raw_text)),
+                    None => clean_inline_markup(raw_text),
+                };
                 push_list_item(
                     &mut root,
                     &stack,
                     &mut list_stack,
                     &mut next_id,
                     *indent,
-                    clean_inline_markup(raw_text),
+                    label,
                     MindNodeKind::Bullet,
                     *line,
                 );
+            }
+            DocBlock::Table(tbl) if include_bullets_and_links => {
+                // Each table row becomes an idea under the current heading.
+                list_stack.clear();
+                let parent_path = stack.last().unwrap().1.clone();
+                for (i, row) in tbl.rows.iter().enumerate() {
+                    let label = table_row_label(row);
+                    if label.is_empty() {
+                        continue;
+                    }
+                    let parent = get_node_mut(&mut root, &parent_path);
+                    if parent.children.len() >= MAX_LIST_CHILDREN {
+                        break;
+                    }
+                    let line = (tbl.start_line + 2 + i).min(tbl.end_line.max(tbl.start_line));
+                    let mut node = new_node(next_id, label, MindNodeKind::Row, line, 0);
+                    node.editable = false;
+                    parent.children.push(node);
+                    next_id += 1;
+                }
             }
             _ => {}
         }
@@ -340,7 +370,22 @@ fn new_node(
         tasks_done: 0,
         tasks_total: 0,
         editable: true,
+        side_hint: None,
         children: Vec::new(),
+    }
+}
+
+/// `Need → Open · Other` from a table row's cells (inline markup removed).
+fn table_row_label(cells: &[String]) -> String {
+    let cells: Vec<String> = cells
+        .iter()
+        .map(|c| clean_inline_markup(c.trim()))
+        .filter(|c| !c.is_empty())
+        .collect();
+    match cells.split_first() {
+        None => String::new(),
+        Some((first, [])) => first.clone(),
+        Some((first, rest)) => format!("{} → {}", first, rest.join(" · ")),
     }
 }
 
@@ -437,31 +482,87 @@ struct Measured {
     lines: Vec<String>,
     /// Total rows needed by this node plus its visible descendants.
     subtree_h: i32,
+    /// Blank rows after each child except the last (`children.len() - 1` entries).
+    gaps: Vec<i32>,
     children: Vec<Measured>,
 }
 
 struct LayoutCtx<'a> {
     collapsed: &'a HashSet<usize>,
     style: MindStyle,
+    density: MindDensity,
     radial: bool,
     out: Vec<PositionedMindNode>,
 }
 
 impl LayoutCtx<'_> {
     fn h_gap(&self, depth: usize) -> i32 {
-        match (self.style, depth) {
+        let base = match (self.style, depth) {
             (_, 0) => 5,
             (MindStyle::Organic, _) => 4,
             (MindStyle::Cards, _) => 5,
+        };
+        match self.density {
+            MindDensity::Roomy => base + 1,
+            MindDensity::Normal => base,
+            MindDensity::Compact => base - 1,
         }
     }
 
-    /// Vertical gap after a sibling subtree at `depth`.
+    /// Vertical gap between sibling subtrees at `depth`.
     fn v_gap(&self, depth: usize) -> i32 {
         match (self.style, depth) {
             (MindStyle::Cards, _) => 1,
+            (MindStyle::Organic, 1) if self.density == MindDensity::Roomy => 2,
             (MindStyle::Organic, 1) => 1,
             (MindStyle::Organic, _) => 0,
+        }
+    }
+
+    /// Gaps between siblings: a wrapped (multi-line) idea gets a blank row on each side so it's
+    /// clear where one idea ends and the next begins.
+    fn sibling_gaps(&self, depth: usize, children: &[Measured]) -> Vec<i32> {
+        let spacious =
+            self.style == MindStyle::Organic && self.density != MindDensity::Compact && depth >= 2;
+        children
+            .windows(2)
+            .map(|pair| {
+                let wrapped = pair[0].height > 1 || pair[1].height > 1;
+                self.v_gap(depth) + (spacious && wrapped) as i32
+            })
+            .collect()
+    }
+
+    /// `(max width, max lines)` for a label at `depth` (Organic style).
+    fn organic_wrap(&self, depth: usize) -> (usize, usize) {
+        match (self.density, depth) {
+            (MindDensity::Roomy, 0) => (30, 2),
+            (MindDensity::Roomy, 1) => (30, 2),
+            (MindDensity::Roomy, _) => (44, 3),
+            (MindDensity::Normal, 0) => (26, 2),
+            (MindDensity::Normal, 1) => (24, 2),
+            (MindDensity::Normal, _) => (30, 3),
+            (MindDensity::Compact, 0) => (24, 2),
+            (MindDensity::Compact, 1) => (20, 2),
+            (MindDensity::Compact, _) => (22, 3),
+        }
+    }
+
+    /// Maximum card width (Cards style).
+    fn card_width(&self, depth: usize) -> usize {
+        let (r0, r1, r2, tree) = match self.density {
+            MindDensity::Roomy => (40, 34, 34, 48),
+            MindDensity::Normal => (34, 28, 26, 40),
+            MindDensity::Compact => (30, 24, 22, 32),
+        };
+        if self.radial {
+            match depth {
+                0 => r0,
+                1 => r1,
+                _ => r2,
+            }
+        } else {
+            tree
         }
     }
 
@@ -471,15 +572,7 @@ impl LayoutCtx<'_> {
         let display = display_label(node);
         let (width, height, lines) = match self.style {
             MindStyle::Cards => {
-                let max_w: usize = if self.radial {
-                    match depth {
-                        0 => 34,
-                        1 => 28,
-                        _ => 26,
-                    }
-                } else {
-                    40
-                };
+                let max_w: usize = self.card_width(depth);
                 let text_w = (max_w - 4).saturating_sub(badge_w + 1).max(6);
                 let lines = wrap_label(&display, text_w, 1);
                 let w = (str_w(&lines[0]) + badge_w + (if badge_w > 0 { 1 } else { 0 }) + 4)
@@ -488,18 +581,21 @@ impl LayoutCtx<'_> {
             }
             MindStyle::Organic => match depth {
                 0 => {
-                    let lines = wrap_label(&display, 24, 2);
+                    let (ww, wl) = self.organic_wrap(0);
+                    let lines = wrap_label(&display, ww, wl);
                     let stats = root_stats_width(node);
                     let inner = lines.iter().map(|l| str_w(l)).max().unwrap_or(0).max(stats);
                     ((inner + 4).max(14) as u16, (lines.len() + 3) as u16, lines)
                 }
                 1 => {
-                    let lines = wrap_label(&display, 20, 2);
+                    let (ww, wl) = self.organic_wrap(1);
+                    let lines = wrap_label(&display, ww, wl);
                     let w = lines_width(&lines, badge_w) + 2;
                     (w as u16, lines.len() as u16, lines)
                 }
                 _ => {
-                    let lines = wrap_label(&display, 22, 3);
+                    let (ww, wl) = self.organic_wrap(depth);
+                    let lines = wrap_label(&display, ww, wl);
                     let w = lines_width(&lines, badge_w) + 2;
                     (w as u16, lines.len() as u16, lines)
                 }
@@ -508,16 +604,13 @@ impl LayoutCtx<'_> {
 
         let mut children = Vec::new();
         let mut subtree_h = height as i32;
+        let mut gaps = Vec::new();
         if !collapsed && !node.children.is_empty() {
-            let mut sum = 0i32;
-            for (i, ch) in node.children.iter().enumerate() {
-                let m = self.measure(ch, depth + 1);
-                if i > 0 {
-                    sum += self.v_gap(depth + 1);
-                }
-                sum += m.subtree_h;
-                children.push(m);
+            for ch in &node.children {
+                children.push(self.measure(ch, depth + 1));
             }
+            gaps = self.sibling_gaps(depth + 1, &children);
+            let sum = children.iter().map(|m| m.subtree_h).sum::<i32>() + gaps.iter().sum::<i32>();
             subtree_h = subtree_h.max(sum);
         }
         if self.style == MindStyle::Cards {
@@ -528,6 +621,7 @@ impl LayoutCtx<'_> {
             height,
             lines,
             subtree_h,
+            gaps,
             children,
         }
     }
@@ -559,8 +653,8 @@ impl LayoutCtx<'_> {
         let mut child_ids = Vec::new();
         let mut child_anchors = Vec::new();
         if !collapsed && !node.children.is_empty() {
-            let block: i32 = m.children.iter().map(|c| c.subtree_h).sum::<i32>()
-                + self.v_gap(depth + 1) * (m.children.len() as i32 - 1);
+            let block: i32 =
+                m.children.iter().map(|c| c.subtree_h).sum::<i32>() + m.gaps.iter().sum::<i32>();
             let mut row = top + (m.subtree_h - block) / 2;
             for (idx, (ch, cm)) in node.children.iter().zip(&m.children).enumerate() {
                 let b = if depth == 0 { idx } else { branch_idx };
@@ -576,7 +670,7 @@ impl LayoutCtx<'_> {
                 );
                 child_anchors.push(a);
                 child_ids.push(ch.id);
-                row += cm.subtree_h + self.v_gap(depth + 1);
+                row += cm.subtree_h + m.gaps.get(idx).copied().unwrap_or(0);
             }
         }
 
@@ -653,13 +747,27 @@ pub fn layout_mind_tree(
     layout: MindMapLayout,
     style: MindStyle,
 ) -> Vec<PositionedMindNode> {
+    layout_mind_tree_with(root, collapsed_ids, layout, style, MindDensity::Normal)
+}
+
+/// [`layout_mind_tree`] with an explicit label density (how wide / airy labels may be).
+pub fn layout_mind_tree_with(
+    root: &MindTreeNode,
+    collapsed_ids: &HashSet<usize>,
+    layout: MindMapLayout,
+    style: MindStyle,
+    density: MindDensity,
+) -> Vec<PositionedMindNode> {
     let root_collapsed = collapsed_ids.contains(&root.id);
+    let hinted = root.children.iter().any(|c| c.side_hint.is_some());
     // `Auto` is resolved by the caller (it needs the panel size); treat it as Radial here.
-    let radial =
-        layout != MindMapLayout::LeftToRight && root.children.len() >= 2 && !root_collapsed;
+    let radial = layout != MindMapLayout::LeftToRight
+        && (root.children.len() >= 2 || hinted)
+        && !root_collapsed;
     let mut ctx = LayoutCtx {
         collapsed: collapsed_ids,
         style,
+        density,
         radial,
         out: Vec::new(),
     };
@@ -671,22 +779,30 @@ pub fn layout_mind_tree(
             rn.side = MindSide::Center;
         }
     } else {
-        // Balance top-level branches across the right and left sides by subtree height.
+        // Balance top-level branches across the right and left sides by subtree height,
+        // unless the branches say which side they belong on.
         let mut right: Vec<usize> = Vec::new();
         let mut left: Vec<usize> = Vec::new();
         let (mut rh, mut lh) = (0i32, 0i32);
+        let gap1 = ctx.v_gap(1);
         for (idx, cm) in m.children.iter().enumerate() {
-            if rh <= lh {
+            let go_right = match root.children[idx].side_hint {
+                Some(MindSide::Left) => false,
+                Some(_) => true,
+                None if hinted => true,
+                None => rh <= lh,
+            };
+            if go_right {
                 right.push(idx);
-                rh += cm.subtree_h + ctx.v_gap(1);
+                rh += cm.subtree_h + gap1;
             } else {
                 left.push(idx);
-                lh += cm.subtree_h + ctx.v_gap(1);
+                lh += cm.subtree_h + gap1;
             }
         }
         let side_h = |ids: &[usize]| -> i32 {
             ids.iter().map(|&i| m.children[i].subtree_h).sum::<i32>()
-                + ctx.v_gap(1) * (ids.len() as i32 - 1).max(0)
+                + gap1 * (ids.len() as i32 - 1).max(0)
         };
         let (rh, lh) = (side_h(&right), side_h(&left));
         let total_h = rh.max(lh).max(m.height as i32);
@@ -711,7 +827,7 @@ pub fn layout_mind_tree(
                     row,
                 );
                 anchors.push(a);
-                row += m.children[i].subtree_h + ctx.v_gap(1);
+                row += m.children[i].subtree_h + gap1;
             }
         }
         let root_h = m.height as i32;
@@ -743,6 +859,117 @@ pub fn layout_mind_tree(
     }
     out.sort_by_key(|n| n.id);
     out
+}
+
+/// Auto-fit step: `None` when `nodes` fit a `vw`×`vh` panel; otherwise the id of the branch to
+/// fold next (the one reaching furthest out, or for height the deepest, busiest branch), or
+/// `Some(None)` when nothing more can be folded.
+pub fn next_fold_to_fit(nodes: &[PositionedMindNode], vw: i32, vh: i32) -> Option<Option<usize>> {
+    let root = nodes.iter().find(|n| n.depth == 0)?;
+    let max_x = nodes
+        .iter()
+        .map(|n| n.x + n.width as i32)
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let max_y = nodes
+        .iter()
+        .map(|n| n.y + n.height as i32)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let too_wide = max_x > vw;
+    if !too_wide && max_y <= vh {
+        return None;
+    }
+    let center = root.x + root.width as i32 / 2;
+    let candidate = if too_wide {
+        nodes
+            .iter()
+            .filter(|n| n.depth >= 2)
+            .max_by_key(|n| {
+                let reach = if n.side == MindSide::Left {
+                    center - n.x
+                } else {
+                    n.x + n.width as i32 - center
+                };
+                (reach, n.depth)
+            })
+            .and_then(|n| n.parent_id)
+    } else {
+        nodes
+            .iter()
+            .filter(|n| n.depth >= 1 && !n.children_ids.is_empty())
+            .max_by_key(|n| (n.depth, n.children_ids.len()))
+            .map(|n| n.id)
+    };
+    Some(candidate.filter(|id| nodes.iter().any(|n| n.id == *id && n.depth >= 1)))
+}
+
+/// Lay out with the roomiest layout + label density that fits a `view` (width, height) panel.
+/// `Auto` tries Radial before the one-sided Tree at each density. When nothing fits, the
+/// candidate with the least overflow wins (auto-fit folding takes it from there). Returns the
+/// nodes plus the layout and density actually used.
+pub fn layout_mind_tree_fit(
+    root: &MindTreeNode,
+    collapsed_ids: &HashSet<usize>,
+    layout: MindMapLayout,
+    style: MindStyle,
+    view: (u16, u16),
+) -> (Vec<PositionedMindNode>, MindMapLayout, MindDensity) {
+    use MindDensity::*;
+    use MindMapLayout::*;
+    let resolved = if layout == Auto { Radial } else { layout };
+    if view.0 == 0 || view.1 == 0 {
+        let nodes = layout_mind_tree_with(root, collapsed_ids, resolved, style, Normal);
+        return (nodes, resolved, Normal);
+    }
+    let candidates: Vec<(MindMapLayout, MindDensity)> = if layout == Auto {
+        vec![
+            (Radial, Roomy),
+            (Radial, Normal),
+            (LeftToRight, Roomy),
+            (LeftToRight, Normal),
+            (Radial, Compact),
+            (LeftToRight, Compact),
+        ]
+    } else {
+        vec![(layout, Roomy), (layout, Normal), (layout, Compact)]
+    };
+    let (vw, vh) = (view.0 as i64, view.1 as i64);
+    let mut best: Option<(i64, Vec<PositionedMindNode>, MindMapLayout, MindDensity)> = None;
+    for (l, d) in candidates {
+        let nodes = layout_mind_tree_with(root, collapsed_ids, l, style, d);
+        let (w, h) = map_extent(&nodes);
+        let (w, h) = (w as i64, h as i64);
+        if w <= vw && h <= vh {
+            return (nodes, l, d);
+        }
+        let overflow = (w - vw).max(0) * vh + (h - vh).max(0) * vw;
+        if best.as_ref().is_none_or(|b| overflow < b.0) {
+            best = Some((overflow, nodes, l, d));
+        }
+    }
+    let (_, nodes, l, d) = best.expect("at least one candidate");
+    (nodes, l, d)
+}
+
+/// Size of the laid-out map in cells (with the renderer's margins).
+pub fn map_extent(nodes: &[PositionedMindNode]) -> (i32, i32) {
+    (
+        nodes
+            .iter()
+            .map(|n| n.x + n.width as i32)
+            .max()
+            .unwrap_or(0)
+            + 2,
+        nodes
+            .iter()
+            .map(|n| n.y + n.height as i32)
+            .max()
+            .unwrap_or(0)
+            + 1,
+    )
 }
 
 /// Label as drawn: tasks get their checkbox glyph.
@@ -927,9 +1154,20 @@ mod tests {
     #[test]
     fn layout_never_overlaps_nodes() {
         let root = build_note_mind_tree("Plan", NOTE, true);
-        for layout in [MindMapLayout::Radial, MindMapLayout::LeftToRight] {
-            for style in [MindStyle::Organic, MindStyle::Cards] {
-                let nodes = layout_mind_tree(&root, &HashSet::new(), layout, style);
+        for (layout, style, density) in [MindMapLayout::Radial, MindMapLayout::LeftToRight]
+            .into_iter()
+            .flat_map(|l| [MindStyle::Organic, MindStyle::Cards].map(|s| (l, s)))
+            .flat_map(|(l, s)| {
+                [
+                    MindDensity::Roomy,
+                    MindDensity::Normal,
+                    MindDensity::Compact,
+                ]
+                .map(|d| (l, s, d))
+            })
+        {
+            {
+                let nodes = layout_mind_tree_with(&root, &HashSet::new(), layout, style, density);
                 for (i, a) in nodes.iter().enumerate() {
                     for b in &nodes[i + 1..] {
                         let overlap = a.x < b.x + b.width as i32
@@ -938,13 +1176,114 @@ mod tests {
                             && b.y < a.y + a.height as i32;
                         assert!(
                             !overlap,
-                            "{:?}/{:?}: '{}' overlaps '{}'",
-                            layout, style, a.label, b.label
+                            "{:?}/{:?}/{:?}: '{}' overlaps '{}'",
+                            layout, style, density, a.label, b.label
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn tables_and_numbered_steps_become_ideas() {
+        let note = "# Home\n\n## Find\n\n| Need | Open |\n|---|---|\n| Search notes | [[Library.base]] |\n| Asbury | [[Asbury Home]] · [[Asbury Index|Index]] |\n\n## Steps\n\n1. Open [[Project]].\n2. Copy `Templates/Project`.\n";
+        let root = build_note_mind_tree("Home", note, true);
+        let find = &root.children[0];
+        let rows: Vec<&str> = find.children.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            rows,
+            [
+                "Search notes → Library.base",
+                "Asbury → Asbury Home · Index"
+            ]
+        );
+        assert!(
+            find.children
+                .iter()
+                .all(|c| c.kind == MindNodeKind::Row && !c.editable)
+        );
+        assert_eq!(
+            find.children[0].source_line, 6,
+            "rows point at their own line"
+        );
+        let steps: Vec<&str> = root.children[1]
+            .children
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect();
+        assert_eq!(steps, ["1. Open Project.", "2. Copy Templates/Project."]);
+    }
+
+    #[test]
+    fn fit_picks_the_roomiest_layout_that_fits() {
+        let long = "# Plan\n\n## Goals\n- Ship a stable release with sync between computers and a migration guide\n- Reach a thousand weekly active users\n\n## Risks\n- Timeline\n";
+        let root = build_note_mind_tree("Plan", long, true);
+        let none = HashSet::new();
+        // Plenty of room: wide labels, so the long bullet needs fewer lines.
+        let (wide, layout, density) = layout_mind_tree_fit(
+            &root,
+            &none,
+            MindMapLayout::Auto,
+            MindStyle::Organic,
+            (220, 50),
+        );
+        assert_eq!(
+            (layout, density),
+            (MindMapLayout::Radial, MindDensity::Roomy)
+        );
+        let (w, h) = map_extent(&wide);
+        assert!(w <= 220 && h <= 50);
+        // A mid-size panel keeps roomy labels but switches to the narrower one-sided tree.
+        let (_, l_mid, d_mid) = layout_mind_tree_fit(
+            &root,
+            &none,
+            MindMapLayout::Auto,
+            MindStyle::Organic,
+            (90, 30),
+        );
+        assert_eq!(
+            (l_mid, d_mid),
+            (MindMapLayout::LeftToRight, MindDensity::Roomy)
+        );
+        // A narrow panel falls back to tighter labels that still fit.
+        let (narrow, _, d2) = layout_mind_tree_fit(
+            &root,
+            &none,
+            MindMapLayout::Auto,
+            MindStyle::Organic,
+            (62, 30),
+        );
+        assert!(map_extent(&narrow).0 <= 62, "{:?}", map_extent(&narrow));
+        assert_ne!(d2, MindDensity::Roomy);
+        let lines = |nodes: &[PositionedMindNode]| {
+            nodes
+                .iter()
+                .find(|n| n.label.starts_with("Ship"))
+                .unwrap()
+                .lines
+                .len()
+        };
+        assert!(lines(&wide) < lines(&narrow), "roomy labels wrap less");
+    }
+
+    #[test]
+    fn side_hints_pin_branches_to_a_side() {
+        let mut root = build_note_mind_tree("Plan", NOTE, true);
+        root.children[0].side_hint = Some(MindSide::Left);
+        root.children[1].side_hint = Some(MindSide::Left);
+        let nodes = layout_mind_tree(
+            &root,
+            &HashSet::new(),
+            MindMapLayout::Radial,
+            MindStyle::Organic,
+        );
+        assert!(
+            nodes
+                .iter()
+                .filter(|n| n.depth >= 1)
+                .all(|n| n.side == MindSide::Left)
+        );
     }
 
     #[test]

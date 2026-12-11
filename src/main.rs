@@ -172,6 +172,9 @@ enum Commands {
         width: u16,
         #[arg(long, default_value_t = 36)]
         height: u16,
+        /// Note to open first (vault-relative path), e.g. "Projects/Plan.md"
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -427,9 +430,10 @@ async fn main() -> Result<()> {
             tab,
             width,
             height,
+            note,
         }) => {
             let (target, _) = resolve_vault_with_first_run(path)?;
-            run_headless_snapshot(&target, &tab, width, height)?;
+            run_headless_snapshot(&target, &tab, width, height, note.as_deref())?;
             return Ok(());
         }
         None => {}
@@ -668,12 +672,21 @@ fn launch_external_editor(path: &Path, line: usize) {
     let _ = cmd.arg(path).status();
 }
 
-fn run_headless_snapshot(path: &Path, tab_name: &str, width: u16, height: u16) -> Result<()> {
+fn run_headless_snapshot(
+    path: &Path,
+    tab_name: &str,
+    width: u16,
+    height: u16,
+    note: Option<&str>,
+) -> Result<()> {
     let vault = VaultIndex::scan(path)?;
     let config = AppConfig::load(path);
     let (tx, rx) = mpsc::unbounded_channel();
     let reg = TransferRegistry::new(vault.root.clone(), config.attachments_folder.clone(), tx);
     let mut app = App::new(vault, config, reg, rx);
+    if let Some(note) = note {
+        app.load_file(note, false);
+    }
 
     match tab_name.to_ascii_lowercase().as_str() {
         "note" => app.tab = ActiveTab::Note,

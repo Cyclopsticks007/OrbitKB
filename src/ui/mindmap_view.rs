@@ -180,8 +180,11 @@ pub fn draw_mindmap_tab(f: &mut Frame, area: Rect, app: &App) {
         MindMapSubMode::HeadingTree => {
             "│ [m] mode · [a] add · [r] rename · [x] tick · [z] focus · [o] dive · [c] style · [L] layout · [d] bullets · [p] panel · Space fold"
         }
+        MindMapSubMode::KnowledgeGraph if app.link_map_active() => {
+            "│ [m] mode · ↵ travel · [o] open · ⌫ back · Space fold · [ / ] hops · [L] layout · [g] global · [f] filter · [p] panel"
+        }
         MindMapSubMode::KnowledgeGraph => {
-            "│ [m] mode · [g] local/global · [L] force/radial · [#] tags · [O] orphans · [f] filter · [o] open"
+            "│ [m] mode · [g] local/global · [L] layout · [#] tags · [O] orphans · [f] filter · [o] open"
         }
         MindMapSubMode::CanvasBoard => {
             "│ [m] mode · [ / ] canvas · [a] card · [e] edit · [c] link · [x] del · HJKL move · [0] fit"
@@ -200,6 +203,7 @@ pub fn draw_mindmap_tab(f: &mut Frame, area: Rect, app: &App) {
 
     match app.mind_mode {
         MindMapSubMode::HeadingTree => draw_heading_mind_tree(f, split[1], app),
+        MindMapSubMode::KnowledgeGraph if app.link_map_active() => draw_link_map(f, split[1], app),
         MindMapSubMode::KnowledgeGraph => draw_knowledge_graph(f, split[1], app),
         MindMapSubMode::CanvasBoard => draw_canvas_board(f, split[1], app),
     }
@@ -300,22 +304,45 @@ fn draw_heading_mind_tree(f: &mut Frame, area: Rect, app: &App) {
         (inner, None)
     };
 
-    draw_mind_canvas(f, map_area, app, insp_area.is_some());
+    let ideas = app.mind_nodes.len().saturating_sub(1)
+        + app.mind_nodes.iter().map(|n| n.hidden_descendants).sum::<usize>();
+    let root = &app.mind_nodes[0];
+    let mv = MapView {
+        nodes: &app.mind_nodes,
+        selected: app.mind_selected_idx,
+        pan: app.mind_pan,
+        style: app.mind_style,
+        viewport: &app.mind_viewport,
+        click: ClickTarget::SelectMindNode,
+        center_stats: crate::mindmap::tree::root_stats(ideas, root.tasks_done, root.tasks_total),
+    };
+    draw_mind_canvas(f, map_area, app, &mv, insp_area.is_some());
     if let Some(r) = insp_area {
-        draw_mind_inspector(f, r, app);
+        draw_mind_inspector(f, r, app, &mv);
     }
 }
 
-fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool) {
-    let organic = app.mind_style == MindStyle::Organic;
-    let max_vx = app.mind_nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
-    let max_vy = app.mind_nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
+/// What the shared map renderer draws: the heading mind map or the Link Map.
+struct MapView<'a> {
+    nodes: &'a [PositionedMindNode],
+    selected: usize,
+    pan: (i32, i32),
+    style: MindStyle,
+    viewport: &'a std::cell::Cell<MindViewport>,
+    click: fn(usize) -> ClickTarget,
+    /// Second line of the center card.
+    center_stats: String,
+}
+
+fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, mv: &MapView, inspector_shown: bool) {
+    let organic = mv.style == MindStyle::Organic;
+    let max_vx = mv.nodes.iter().map(|n| n.x + n.width as i32).max().unwrap_or(0) + 2;
+    let max_vy = mv.nodes.iter().map(|n| n.y + n.height as i32).max().unwrap_or(0) + 1;
 
     // Center the whole map when it fits, otherwise keep the selected node in view.
-    let sel = app
-        .mind_nodes
-        .get(app.mind_selected_idx)
-        .unwrap_or(&app.mind_nodes[0]);
+    let sel = mv.nodes
+        .get(mv.selected)
+        .unwrap_or(&mv.nodes[0]);
     let view_w = inner.width as i32;
     let view_h = inner.height as i32;
     let base_scroll_x = if max_vx <= view_w {
@@ -329,17 +356,16 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
     } else {
         (sel.anchor_y() - view_h / 2).clamp(0, (max_vy - view_h).max(0))
     };
-    let scroll_x = base_scroll_x + app.mind_pan.0;
-    let scroll_y = base_scroll_y + app.mind_pan.1;
-    app.mind_viewport.set(MindViewport {
+    let scroll_x = base_scroll_x + mv.pan.0;
+    let scroll_y = base_scroll_y + mv.pan.1;
+    mv.viewport.set(MindViewport {
         width: inner.width,
         height: inner.height,
         scroll: (scroll_x, scroll_y),
         extent: (max_vx, max_vy),
     });
 
-    let id_map: HashMap<usize, usize> = app
-        .mind_nodes
+    let id_map: HashMap<usize, usize> = mv.nodes
         .iter()
         .enumerate()
         .map(|(idx, n)| (n.id, idx))
@@ -348,11 +374,11 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
     // 1. Connectors: heavy trunks from the center, light rounded twigs further out.
     let mut light = ConnectorGrid::new();
     let mut heavy = ConnectorGrid::new();
-    for node in &app.mind_nodes {
+    for node in mv.nodes {
         let Some(&p_idx) = node.parent_id.and_then(|pid| id_map.get(&pid)) else {
             continue;
         };
-        let parent = &app.mind_nodes[p_idx];
+        let parent = &mv.nodes[p_idx];
         let col = branch_color(&app.theme, node.branch_idx);
         let grid = if organic && node.depth == 1 { &mut heavy } else { &mut light };
         let (py, cy) = (parent.anchor_y(), node.anchor_y());
@@ -377,17 +403,20 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
     light.render(buf, inner, scroll_x, scroll_y);
     for (&(vx, vy), &(mask, color)) in &heavy.cells {
         let (rx, ry) = (vx - scroll_x, vy - scroll_y);
-        if rx >= 0 && ry >= 0 && rx < view_w && ry < view_h {
-            if let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16)) {
-                cell.set_char(heavy_mask_to_char(mask))
-                    .set_style(Style::default().fg(color));
-            }
+        if rx >= 0
+            && ry >= 0
+            && rx < view_w
+            && ry < view_h
+            && let Some(cell) = buf.cell_mut((inner.x + rx as u16, inner.y + ry as u16))
+        {
+            cell.set_char(heavy_mask_to_char(mask))
+                .set_style(Style::default().fg(color));
         }
     }
 
     // 2. Nodes
     let box_chars = app.config.border_style.table_chars();
-    for (idx, node) in app.mind_nodes.iter().enumerate() {
+    for (idx, node) in mv.nodes.iter().enumerate() {
         let (w, h) = (node.width as i32, node.height as i32);
         if node.x + w <= scroll_x
             || node.x >= scroll_x + view_w
@@ -403,12 +432,12 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
         if vis_x2 > vis_x1 && vis_y2 > vis_y1 {
             app.register_click_region(
                 Rect::new(inner.x + vis_x1, inner.y + vis_y1, vis_x2 - vis_x1, vis_y2 - vis_y1),
-                ClickTarget::SelectMindNode(idx),
+                (mv.click)(idx),
             );
         }
-        let is_sel = idx == app.mind_selected_idx;
+        let is_sel = idx == mv.selected;
         if node.depth == 0 || !organic {
-            draw_mind_card(buf, inner, app, node, is_sel, scroll_x, scroll_y, &box_chars);
+            draw_mind_card(buf, inner, app, mv, node, is_sel, scroll_x, scroll_y, &box_chars);
         } else {
             draw_mind_label(buf, inner, app, node, is_sel, scroll_x, scroll_y);
         }
@@ -435,7 +464,7 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
     if overflow && !inspector_shown && view_w >= 60 && view_h >= 14 {
         // Bottom-right corner, but only over empty space.
         let mini = Rect::new(inner.x + inner.width - 25, inner.y + inner.height - 9, 24, 8);
-        let covers_node = app.mind_nodes.iter().any(|n| {
+        let covers_node = mv.nodes.iter().any(|n| {
             let nx = inner.x as i32 + n.x - scroll_x;
             let ny = inner.y as i32 + n.y - scroll_y;
             nx < (mini.x + mini.width) as i32
@@ -444,7 +473,7 @@ fn draw_mind_canvas(f: &mut Frame, inner: Rect, app: &App, inspector_shown: bool
                 && mini.y as i32 <= ny + n.height as i32
         });
         if !covers_node {
-            draw_mind_minimap(buf, mini, app);
+            draw_mind_minimap(buf, mini, app, mv);
         }
     }
 }
@@ -455,6 +484,7 @@ fn draw_mind_card(
     buf: &mut Buffer,
     inner: Rect,
     app: &App,
+    mv: &MapView,
     node: &PositionedMindNode,
     is_sel: bool,
     scroll_x: i32,
@@ -504,16 +534,14 @@ fn draw_mind_card(
     }
 
     let text_w = (w - 4).max(0) as u16;
-    if is_center && app.mind_style == MindStyle::Organic {
+    if is_center && mv.style == MindStyle::Organic {
         // Centered title lines + a stats line.
         for (i, line) in node.lines.iter().enumerate() {
             let lw = UnicodeWidthStr::width(line.as_str()) as i32;
             let x = node.x + (w - lw) / 2;
             put_clipped_str(buf, inner, x - scroll_x, node.y + 1 + i as i32 - scroll_y, text_w + 2, line, t_style);
         }
-        let ideas = app.mind_nodes.len().saturating_sub(1)
-            + app.mind_nodes.iter().map(|n| n.hidden_descendants).sum::<usize>();
-        let stats = crate::mindmap::tree::root_stats(ideas, node.tasks_done, node.tasks_total);
+        let stats = mv.center_stats.clone();
         let sw = UnicodeWidthStr::width(stats.as_str()) as i32;
         put_clipped_str(
             buf,
@@ -616,8 +644,8 @@ fn draw_mind_label(
 }
 
 /// Overview of the whole map with the visible region shaded, drawn into `mini` (screen coords).
-fn draw_mind_minimap(buf: &mut Buffer, mini: Rect, app: &App) {
-    let view = app.mind_viewport.get();
+fn draw_mind_minimap(buf: &mut Buffer, mini: Rect, app: &App, mv: &MapView) {
+    let view = mv.viewport.get();
     let extent = (view.extent.0.max(1), view.extent.1.max(1));
     let (mw, mh) = (mini.width as i32, mini.height as i32);
     if mw < 8 || mh < 4 {
@@ -668,10 +696,10 @@ fn draw_mind_minimap(buf: &mut Buffer, mini: Rect, app: &App) {
         }
     }
 
-    for (idx, n) in app.mind_nodes.iter().enumerate() {
+    for (idx, n) in mv.nodes.iter().enumerate() {
         let mx = (1 + (n.x + n.width as i32 / 2) * cw / extent.0).clamp(1, cw);
         let my = (1 + n.anchor_y() * ch / extent.1).clamp(1, ch);
-        let is_sel = idx == app.mind_selected_idx;
+        let is_sel = idx == mv.selected;
         let (glyph, fg) = match (is_sel, n.depth) {
             (true, _) => ("◆", app.theme.warning),
             (_, 0) => ("●", app.theme.accent),
@@ -694,8 +722,8 @@ fn draw_mind_minimap(buf: &mut Buffer, mini: Rect, app: &App) {
     }
 }
 
-fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
-    let Some(node) = app.mind_nodes.get(app.mind_selected_idx) else {
+fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App, mv: &MapView) {
+    let Some(node) = mv.nodes.get(mv.selected) else {
         return;
     };
     let block = Block::default()
@@ -713,7 +741,7 @@ fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     let mut link_rows: Vec<(u16, crate::markdown::wikilinks::WikiLink)> = Vec::new();
 
-    for l in wrap_lines(&[node.label.clone()], w.saturating_sub(2), 3) {
+    for l in wrap_lines(std::slice::from_ref(&node.label), w.saturating_sub(2), 3) {
         let prefix = if lines.is_empty() { "◆ " } else { "  " };
         lines.push(Line::from(vec![
             Span::styled(prefix, Style::default().fg(col)),
@@ -727,6 +755,7 @@ fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
         MindNodeKind::Task(true) => "Task · done".to_string(),
         MindNodeKind::Task(false) => "Task · open".to_string(),
         MindNodeKind::Link => "Link".to_string(),
+        MindNodeKind::Row => "Table row".to_string(),
     };
     let mut meta = format!("{} · line {}", kind, node.source_line + 1);
     if node.tasks_total > 0 && !matches!(node.kind, MindNodeKind::Task(_)) {
@@ -781,18 +810,23 @@ fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
         Line::from([key("  z ", "focus      "), key("⌫ ", "zoom out")].concat()),
         Line::from([key("  ↵ ", "read note  "), key("o ", "follow link")].concat()),
     ];
-    if !node.editable {
+    if node.kind == MindNodeKind::Row {
+        keys.push(Line::from(Span::styled(
+            "  (table row: edit it in the note)",
+            Style::default().fg(app.theme.fg_muted),
+        )));
+    } else if !node.editable {
         keys.push(Line::from(Span::styled(
             "  (```mindmap block: read-only)",
             Style::default().fg(app.theme.fg_muted),
         )));
     }
     let room = inner.height as usize;
-    let view = app.mind_viewport.get();
+    let view = mv.viewport.get();
     let overflow = view.extent.0 > view.width as i32 || view.extent.1 > view.height as i32;
     let mini_h = 8usize;
     let mut mini_row = None;
-    if lines.len() + keys.len() + 1 <= room {
+    if lines.len() + keys.len() < room {
         let mut pad = room - lines.len() - keys.len();
         if overflow && pad > mini_h + 1 {
             pad -= mini_h + 1;
@@ -819,7 +853,303 @@ fn draw_mind_inspector(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height));
     if let Some(row) = mini_row {
         let mini = Rect::new(inner.x + 2, inner.y + row, inner.width.saturating_sub(4).min(30), mini_h as u16);
-        draw_mind_minimap(f.buffer_mut(), mini, app);
+        draw_mind_minimap(f.buffer_mut(), mini, app, mv);
+    }
+}
+
+// ============================================================================
+// 2a. LINK MAP — the note's neighbourhood as a mind map
+// ============================================================================
+
+fn draw_link_map(f: &mut Frame, area: Rect, app: &App) {
+    let border_type = app.config.border_style.to_border_type();
+    let filter_badge = if app.graph_filtering {
+        format!(" · Filter: {}▌", app.graph_filter)
+    } else if !app.graph_filter.is_empty() {
+        format!(" · Filter: '{}'", app.graph_filter)
+    } else {
+        String::new()
+    };
+    let (center, count) = app
+        .link_map
+        .as_ref()
+        .map(|m| (m.tree.label.clone(), m.note_count))
+        .unwrap_or_else(|| ("No note open".to_string(), 0));
+    let title = format!(
+        " ◉ Link Map — {} · {}-hop · {} linked note{}{} ",
+        center,
+        app.graph_hops,
+        count,
+        if count == 1 { "" } else { "s" },
+        filter_badge
+    );
+    let crumb = breadcrumb_for_node(&app.link_nodes, app.link_selected)
+        .into_iter()
+        .map(|c| c.trim_start_matches(['⇄', '↩', ' ']).to_string())
+        .collect::<Vec<_>>()
+        .join(" › ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(app.theme.border_style(true))
+        .style(Style::default().bg(app.theme.bg_panel))
+        .title(Span::styled(title, app.theme.title_style(true)))
+        .title_bottom(Span::styled(
+            format!(" {} ", truncate_chars(&crumb, area.width.saturating_sub(6) as usize)),
+            Style::default().fg(app.theme.fg_dim),
+        ));
+    let inner = block.inner(area);
+    app.register_copy_pane(inner, true);
+    f.render_widget(block, area);
+    if inner.width < 10 || inner.height < 4 {
+        return;
+    }
+    let Some(map) = &app.link_map else {
+        let msg = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "Open a note to see what it links to and what links to it.",
+                Style::default().fg(app.theme.fg_dim),
+            )),
+        ])
+        .alignment(ratatui::layout::Alignment::Center);
+        f.render_widget(msg, inner);
+        return;
+    };
+    if app.link_nodes.is_empty() {
+        return;
+    }
+
+    let insp_w = 34u16.min(inner.width / 3);
+    let show_inspector = app.mind_inspector && inner.width >= 100;
+    let (map_area, insp_area) = if show_inspector {
+        (
+            Rect::new(inner.x, inner.y, inner.width - insp_w, inner.height),
+            Some(Rect::new(inner.x + inner.width - insp_w, inner.y, insp_w, inner.height)),
+        )
+    } else {
+        (inner, None)
+    };
+    let mv = MapView {
+        nodes: &app.link_nodes,
+        selected: app.link_selected,
+        pan: app.link_pan,
+        style: app.mind_style,
+        viewport: &app.link_viewport,
+        click: ClickTarget::SelectLinkNode,
+        center_stats: map.stats(),
+    };
+    draw_mind_canvas(f, map_area, app, &mv, insp_area.is_some());
+
+    if map.tree.children.is_empty() {
+        let msg = if app.graph_filter.is_empty() {
+            "No [[links]] to or from this note yet."
+        } else {
+            "No linked notes match the filter (Esc clears it)."
+        };
+        let w = UnicodeWidthStr::width(msg) as u16;
+        let x = map_area.x + map_area.width.saturating_sub(w) / 2;
+        let y = map_area.y + map_area.height * 2 / 3;
+        f.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(app.theme.fg_muted))),
+            Rect::new(x, y, w.min(map_area.width), 1),
+        );
+    }
+    if let Some(r) = insp_area {
+        draw_link_inspector(f, r, app, &mv);
+    }
+}
+
+/// First readable lines of a note: no frontmatter, title, tables, code or embeds.
+fn note_preview_lines(raw: &str, max: usize) -> Vec<String> {
+    let body_start = crate::yaml::extract_frontmatter(raw).2;
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut skipped_title = false;
+    for line in raw.lines().skip(body_start) {
+        let t = line.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() || t.starts_with('|') || t.starts_with("![[") || t == "---" {
+            continue;
+        }
+        if !skipped_title && t.starts_with("# ") {
+            skipped_title = true;
+            continue;
+        }
+        if t.starts_with('#') && t.trim_start_matches('#').starts_with(' ') {
+            if out.is_empty() {
+                continue; // no intro text: start with the first section's text
+            }
+            break; // the intro is enough
+        }
+        let t = t.trim_start_matches('>').trim();
+        let t = t.trim_start_matches('#').trim();
+        let t = t
+            .strip_prefix("- ")
+            .or_else(|| t.strip_prefix("* "))
+            .unwrap_or(t);
+        let t = match t.strip_prefix("[!").and_then(|r| r.split_once(']')) {
+            Some((kind, rest)) => format!("{} · {}", kind.trim_end_matches(['-', '+']).to_uppercase(), rest.trim()),
+            None => t.to_string(),
+        };
+        let cleaned = crate::mindmap::tree::clean_inline_markup(&t);
+        if !cleaned.trim().is_empty() {
+            out.push(cleaned);
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+fn draw_link_inspector(f: &mut Frame, area: Rect, app: &App, mv: &MapView) {
+    let Some(node) = app.link_nodes.get(app.link_selected) else {
+        return;
+    };
+    let Some(map) = &app.link_map else {
+        return;
+    };
+    let info = map.info.get(&node.id);
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(app.theme.border))
+        .style(Style::default().bg(app.theme.bg_panel));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width < 12 {
+        return;
+    }
+    let w = inner.width.saturating_sub(2) as usize;
+    let col = mind_node_color(app, node);
+    let heading = Style::default().fg(app.theme.fg_muted).add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(app.theme.fg_dim);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut click_rows: Vec<(u16, ClickTarget)> = Vec::new();
+
+    let name = node.label.trim_start_matches(['⇄', '↩', ' ']).to_string();
+    for l in wrap_lines(&[name], w.saturating_sub(2), 2) {
+        let prefix = if lines.is_empty() { "◆ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(col)),
+            Span::styled(l, Style::default().fg(app.theme.fg).add_modifier(Modifier::BOLD)),
+        ]));
+    }
+
+    match info.and_then(|i| i.rel_path.clone()) {
+        None => {
+            // Folder group.
+            let n = node.children_ids.len() + node.hidden_descendants;
+            lines.push(Line::from(Span::styled(
+                format!("  Folder group · {} note{}", n, if n == 1 { "" } else { "s" }),
+                dim,
+            )));
+        }
+        Some(rel) => {
+            let info = info.expect("info for a path");
+            lines.push(Line::from(vec![
+                Span::styled("  ● ", Style::default().fg(branch_color(&app.theme, info.color_group))),
+                Span::styled(truncate_chars(&info.folder, w.saturating_sub(4)), dim),
+            ]));
+            let outs = crate::mindmap::linkmap::outgoing(&app.vault, &rel).len();
+            let ins = crate::mindmap::linkmap::incoming(&app.vault, &rel).len();
+            lines.push(Line::from(vec![
+                Span::styled(format!("  ↗ {} out", outs), Style::default().fg(app.theme.accent)),
+                Span::styled("  ·  ", Style::default().fg(app.theme.fg_muted)),
+                Span::styled(format!("↩ {} in", ins), Style::default().fg(app.theme.accent_secondary)),
+            ]));
+            if info.hop > 0 {
+                // How it connects to the note it hangs off.
+                let mut parent = node.parent_id;
+                let mut parent_name = None;
+                while let Some(pid) = parent {
+                    let pn = app.link_nodes.iter().find(|n| n.id == pid);
+                    if map.info.get(&pid).is_some_and(|i| i.rel_path.is_some()) {
+                        parent_name = pn.map(|n| n.label.trim_start_matches(['⇄', '↩', ' ']).to_string());
+                        break;
+                    }
+                    parent = pn.and_then(|n| n.parent_id);
+                }
+                let p = parent_name.unwrap_or_default();
+                let rel_txt = match info.dir {
+                    crate::mindmap::linkmap::LinkDir::Out => format!("linked from {}", p),
+                    crate::mindmap::linkmap::LinkDir::In => format!("links to {}", p),
+                    crate::mindmap::linkmap::LinkDir::Both => format!("linked both ways with {}", p),
+                };
+                for l in wrap_lines(&[rel_txt], w.saturating_sub(2), 2) {
+                    lines.push(Line::from(Span::styled(format!("  {}", l), Style::default().fg(app.theme.fg_muted))));
+                }
+            }
+            if let Some(note) = app.vault.notes.get(&rel) {
+                if !note.tags.is_empty() {
+                    let tags = format!("♯{}", note.tags.join(" ♯"));
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", truncate_chars(&tags, w.saturating_sub(2))),
+                        Style::default().fg(app.theme.tag_fg),
+                    )));
+                }
+                let preview = note_preview_lines(&note.raw_content, 6);
+                if !preview.is_empty() {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled("  PREVIEW", heading)));
+                    for l in wrap_lines(&preview, w.saturating_sub(2), 8) {
+                        lines.push(Line::from(Span::styled(format!("  {}", l), Style::default().fg(app.theme.fg))));
+                    }
+                }
+            } else {
+                lines.push(Line::from(Span::styled("  File (not a note) · ↵ opens it", dim)));
+            }
+            lines.push(Line::from(""));
+            click_rows.push((lines.len() as u16, ClickTarget::OpenFile(rel.clone())));
+            lines.push(Line::from(Span::styled(
+                format!("  ↗ Open {}", truncate_chars(&rel, w.saturating_sub(9))),
+                Style::default().fg(app.theme.wikilink),
+            )));
+        }
+    }
+
+    let key = |k: &'static str, what: &'static str| {
+        vec![
+            Span::styled(k, Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(what, Style::default().fg(app.theme.fg_dim)),
+        ]
+    };
+    let keys: Vec<Line> = vec![
+        Line::from(Span::styled("  ACTIONS", heading)),
+        Line::from([key("  ↵ ", "travel here "), key("o ", "open note")].concat()),
+        Line::from([key("  ␣ ", "fold        "), key("⌫ ", "back")].concat()),
+        Line::from([key("  [ ", "fewer hops  "), key("] ", "more hops")].concat()),
+        Line::from([key("  L ", "layout      "), key("g ", "whole vault")].concat()),
+    ];
+    let room = inner.height as usize;
+    let view = mv.viewport.get();
+    let overflow = view.extent.0 > view.width as i32 || view.extent.1 > view.height as i32;
+    let mini_h = 8usize;
+    let mut mini_row = None;
+    if lines.len() + keys.len() < room {
+        let mut pad = room - lines.len() - keys.len();
+        if overflow && pad > mini_h + 1 {
+            pad -= mini_h + 1;
+            lines.extend(std::iter::repeat_n(Line::from(""), pad));
+            mini_row = Some(lines.len() as u16);
+            lines.extend(std::iter::repeat_n(Line::from(""), mini_h + 1));
+        } else {
+            lines.extend(std::iter::repeat_n(Line::from(""), pad));
+        }
+        lines.extend(keys);
+    }
+    for (row, target) in click_rows {
+        if row < inner.height {
+            app.register_click_region(Rect::new(inner.x, inner.y + row, inner.width, 1), target);
+        }
+    }
+    f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height));
+    if let Some(row) = mini_row {
+        let mini = Rect::new(inner.x + 2, inner.y + row, inner.width.saturating_sub(4).min(30), mini_h as u16);
+        draw_mind_minimap(f.buffer_mut(), mini, app, mv);
     }
 }
 
@@ -865,6 +1195,8 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
         .min(graph.nodes.len().saturating_sub(1));
     let neighbors = graph.neighbors_of(selected_idx);
     let theme = app.theme.clone();
+    // Draw only a spanning skeleton of the links; the rest appear when they touch the selection.
+    let skeleton = graph_skeleton(graph);
 
     let graph_block = Block::default()
         .borders(Borders::ALL)
@@ -903,10 +1235,10 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
         .background_color(theme.bg_panel)
         .block(graph_block)
         .paint(|ctx| {
-            // Background edges (dimmed — Obsidian focus mode!)
-            for edge in &graph.edges {
+            // Background edges: the skeleton only, so the picture stays readable.
+            for (ei, edge) in graph.edges.iter().enumerate() {
                 let touches_sel = edge.from_idx == selected_idx || edge.to_idx == selected_idx;
-                if touches_sel {
+                if touches_sel || !skeleton.contains(&ei) {
                     continue;
                 }
                 let n1 = &graph.nodes[edge.from_idx];
@@ -1053,21 +1385,18 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
             let node = &graph.nodes[idx];
             let is_sel = idx == selected_idx;
             let is_neighbor = neighbors.contains(&idx);
-            let max_lbl = if is_sel { 26 } else { 20 };
+            let max_lbl = if is_sel || node.is_center { 32 } else if is_neighbor { 26 } else { 20 };
             let raw_lbl = truncate_chars(&node.label, max_lbl);
-            let display = if is_sel {
-                format!(" {} ", raw_lbl)
-            } else {
-                raw_lbl
-            };
+            // A one-cell margin on both sides keeps link lines from running into the text.
+            let display = format!(" {} ", raw_lbl);
             let lw = UnicodeWidthStr::width(display.as_str()).max(1);
 
             // Try 4 non-overlapping label positions around (cx, cy): right, below, above, left
             let candidates: [(isize, isize); 4] = [
-                (cx as isize + 2, cy as isize),
+                (cx as isize + 1, cy as isize),
                 (cx as isize - (lw as isize / 2), cy as isize + 1),
                 (cx as isize - (lw as isize / 2), cy as isize - 1),
-                (cx as isize - lw as isize - 1, cy as isize),
+                (cx as isize - lw as isize, cy as isize),
             ];
 
             let mut chosen: Option<(usize, usize)> = None;
@@ -1086,7 +1415,7 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
 
             // Always render selected node's label even if crowded!
             if chosen.is_none() && is_sel {
-                let lx = (cx + 2).min(w.saturating_sub(lw));
+                let lx = (cx + 1).min(w.saturating_sub(lw));
                 chosen = Some((lx, cy));
             }
 
@@ -1268,6 +1597,38 @@ fn draw_knowledge_graph(f: &mut Frame, area: Rect, app: &App) {
             );
         }
     }
+}
+
+/// Edge indices of a breadth-first spanning forest: from the center note (then the most-linked
+/// note of every other cluster), each note keeps just the link it was first reached by.
+fn graph_skeleton(graph: &crate::mindmap::graph::KnowledgeGraph) -> std::collections::HashSet<usize> {
+    let n = graph.nodes.len();
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for (ei, e) in graph.edges.iter().enumerate() {
+        adj[e.from_idx].push((e.to_idx, ei));
+        adj[e.to_idx].push((e.from_idx, ei));
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| (!graph.nodes[i].is_center, usize::MAX - graph.nodes[i].degree));
+    let mut seen = vec![false; n];
+    let mut keep = std::collections::HashSet::new();
+    for start in order {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut queue = std::collections::VecDeque::from([start]);
+        while let Some(u) = queue.pop_front() {
+            for &(v, ei) in &adj[u] {
+                if !seen[v] {
+                    seen[v] = true;
+                    keep.insert(ei);
+                    queue.push_back(v);
+                }
+            }
+        }
+    }
+    keep
 }
 
 // ============================================================================
