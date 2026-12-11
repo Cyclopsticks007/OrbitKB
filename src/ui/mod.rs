@@ -317,7 +317,7 @@ fn draw_modal_overlay(f: &mut Frame, area: Rect, app: &App) {
                 key_row("V / :vault", "Point Orbit KB to any Obsidian vault or create a starter vault", &app.theme),
                 key_row("Drag / y / Y", "Mouse drag-select text · [y] Copy selection/view · [Y] Copy All as displayed", &app.theme),
                 key_row("/", "Fuzzy finder across titles, YAML aliases, #tags, .todo tasks, and full text", &app.theme),
-                key_row(":", "Command prompt (:vault, :todo, :image, :daily, :update, :fmt, :remote, :q)", &app.theme),
+                key_row(":", "Command prompt (:vault, :todo, :image, :daily, :update, :fmt, :remote, :w, :q!, :q)", &app.theme),
                 key_row("t / T / i", "Cycle Orbit themes (forward / backward) & icon sets (Unicode/Nerd/ASCII)", &app.theme),
                 key_row("Alt+D", "Open or create today's Daily Note", &app.theme),
                 key_row("Alt+← / Backspace", "Navigate backward in [[Wikilink]] history", &app.theme),

@@ -204,7 +204,7 @@ You can also check or update manually anytime:
 | `Drag` / `y` / `Y` | Click-and-drag to select & copy text as displayed · `y` Copy selection/view · `Y` Copy All as displayed |
 | `V` | Open Vault Picker / switch vaults live |
 | `/` | Fuzzy Finder across titles, YAML `aliases`, `#tags`, `.todo` tasks, headings & full text with live preview |
-| `:` | Command Prompt (`:vault`, `:new`, `:todo`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q`) |
+| `:` | Command Prompt (`:vault`, `:new`, `:todo`, `:daily`, `:fmt`, `:fmt-all`, `:theme`, `:fetch`, `:remote`, `:w`, `:q!` discard edits, `:q`) |
 | `t` / `T` | Cycle built-in Orbit themes forward / backward |
 | `i` | Cycle icon sets (`Unicode` → `Nerd Fonts` → `ASCII`) |
 | `Alt+D` | Open or create today's Daily Note |

@@ -48,7 +48,10 @@ impl FileKind {
             "pdf" => FileKind::Pdf,
             "zip" | "tar" | "gz" | "tgz" | "7z" | "xz" => FileKind::Archive,
             "toml" | "json" | "txt" | "rs" | "py" | "js" | "ts" | "tsx" | "go" | "sh" | "sql"
-            | "html" | "css" | "xml" | "lua" | "c" | "cpp" | "h" => FileKind::CodeText,
+            | "html" | "css" | "xml" | "lua" | "c" | "cpp" | "h" | "text" | "org" | "rst"
+            | "adoc" | "asciidoc" | "mdx" | "tex" | "bib" | "log" | "ini" | "cfg" | "conf"
+            | "properties" | "jsx" | "mjs" | "cjs" | "scss" | "less" | "rb" | "java" | "kt"
+            | "swift" | "php" | "zsh" | "bash" | "fish" | "ps1" | "bat" => FileKind::CodeText,
             _ => FileKind::Binary,
         }
     }
@@ -213,8 +216,9 @@ impl VaultIndex {
         self.tag_index.clear();
         self.directories.clear();
 
+        // Follow symlinked notes & folders like Obsidian does (walkdir skips symlink loops for us).
         for entry in WalkDir::new(&self.root)
-            .follow_links(false)
+            .follow_links(true)
             .into_iter()
             .filter_entry(|e| !should_ignore_entry(e.path(), &self.root))
         {
@@ -302,7 +306,8 @@ impl VaultIndex {
                 .or_insert_with(|| rel_path.clone());
 
             if kind == FileKind::Markdown {
-                if let Ok(raw_content) = fs::read_to_string(&abs_path) {
+                // Decode UTF-16 / Windows-1252 notes too, so notes from other systems still render.
+                if let Ok((raw_content, _)) = read_text_file(&abs_path) {
                     let record = build_note_record(
                         rel_path.clone(),
                         abs_path,
@@ -709,12 +714,18 @@ impl VaultIndex {
     }
 
     pub fn save_text_file(&mut self, rel_path: &str, content: &str) -> Result<()> {
-        let clean_rel = sanitize_rel_path(rel_path)?;
-        let abs = self.root.join(&clean_rel);
+        // Existing files are written back to their real on-disk path. Re-sanitizing would trim
+        // names such as " Inbox/Note.md" and silently write a second copy somewhere else.
+        let abs = match self.files.iter().find(|f| f.rel_path == rel_path) {
+            Some(existing) => existing.abs_path.clone(),
+            None => self.root.join(sanitize_rel_path(rel_path)?),
+        };
         if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent)
+                .map_err(|e| anyhow!("Couldn't save '{}': {}", rel_path, describe_io_error(&e)))?;
         }
-        fs::write(&abs, content)?;
+        fs::write(&abs, content)
+            .map_err(|e| anyhow!("Couldn't save '{}': {}", rel_path, describe_io_error(&e)))?;
         self.rescan()?;
         Ok(())
     }
@@ -915,4 +926,107 @@ pub fn sanitize_rel_path(input: &str) -> Result<String> {
         }
     }
     Ok(trimmed.to_string())
+}
+
+/// Character encoding a text file was read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    /// Legacy single-byte Windows / Latin-1 text (e.g. notes saved by older Windows apps).
+    Windows1252,
+}
+
+impl TextEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Utf16Le => "UTF-16 LE",
+            TextEncoding::Utf16Be => "UTF-16 BE",
+            TextEncoding::Windows1252 => "Windows-1252",
+        }
+    }
+}
+
+/// Read a text file for viewing or editing. UTF-8 is used when valid; UTF-16 files with a BOM
+/// (Windows Notepad "Unicode") and legacy Windows-1252 / Latin-1 files are decoded instead of
+/// failing, so notes copied from other systems can still be opened. Saving writes UTF-8.
+pub fn read_text_file(path: &Path) -> std::io::Result<(String, TextEncoding)> {
+    Ok(decode_text(fs::read(path)?))
+}
+
+pub fn decode_text(bytes: Vec<u8>) -> (String, TextEncoding) {
+    if let [0xFF, 0xFE, rest @ ..] = bytes.as_slice() {
+        return (decode_utf16(rest, u16::from_le_bytes), TextEncoding::Utf16Le);
+    }
+    if let [0xFE, 0xFF, rest @ ..] = bytes.as_slice() {
+        return (decode_utf16(rest, u16::from_be_bytes), TextEncoding::Utf16Be);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, TextEncoding::Utf8),
+        Err(err) => {
+            let text = err.as_bytes().iter().map(|&b| windows_1252_char(b)).collect();
+            (text, TextEncoding::Windows1252)
+        }
+    }
+}
+
+/// Cheap check used for files with unknown extensions: no NUL bytes in the first 8 KiB and
+/// either valid UTF-8 or a UTF-16 byte-order mark.
+pub fn looks_like_text_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = Vec::with_capacity(8192);
+    if file.take(8192).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+        return true;
+    }
+    if head.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&head) {
+        Ok(_) => true,
+        // Only the 8 KiB cut may split a multi-byte character at the very end.
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+/// Human-readable explanation of an I/O error, with a hint for permission problems.
+pub fn describe_io_error(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => format!(
+            "{} — the file or its folder is read-only, locked, or owned by another user. Make it writable and try again.",
+            err
+        ),
+        std::io::ErrorKind::NotFound => format!(
+            "{} — it may have been moved or deleted outside Orbit KB. Press [R] in 1 Vault to rescan.",
+            err
+        ),
+        _ => err.to_string(),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| to_u16([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn windows_1252_char(byte: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[(byte - 0x80) as usize],
+        _ => byte as char,
+    }
 }

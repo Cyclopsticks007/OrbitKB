@@ -33,7 +33,9 @@ use crate::transfer::{
 use crate::ui::note_view::render_parsed_document;
 use crate::update::{UpdateStatus, check_latest_release};
 use crate::vault::preview::{FilePreview, load_non_md_preview};
-use crate::vault::{FileKind, VaultIndex};
+use crate::vault::{
+    FileKind, TextEncoding, VaultIndex, describe_io_error, looks_like_text_file, read_text_file,
+};
 use crate::yaml::{YamlValue, extract_frontmatter, replace_frontmatter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1550,28 +1552,56 @@ impl App {
             self.status_msg = "No editable file selected.".to_string();
             return;
         };
-        let Some(vf) = self.vault.files.iter().find(|f| f.rel_path == rel) else {
+        let Some(vf) = self.vault.files.iter().find(|f| f.rel_path == rel).cloned() else {
+            self.status_msg = format!(
+                "Can't edit '{}': it isn't in the vault index (moved, renamed or deleted outside Orbit KB?). Press [R] in 1 Vault to rescan.",
+                rel
+            );
             return;
         };
-        if !vf.kind.is_editable_text() {
+        let sniffed_text = vf.kind == FileKind::Binary && looks_like_text_file(&vf.abs_path);
+        if !vf.kind.is_editable_text() && !sniffed_text {
             self.status_msg = format!("'{}' is a binary file — press [d] to download.", rel);
             return;
         }
-        if let Ok(raw) = std::fs::read_to_string(&vf.abs_path) {
-            self.active_file = Some(rel.clone());
-            let mut ed = TextEditor::new(rel.clone(), &raw, self.config.vim_mode);
-            // When editing from 1 Vault, keep Explorer on the left and open Editor in the right pane!
-            if self.tab == ActiveTab::Vault {
-                ed.split_preview = false;
-            } else {
-                self.tab = ActiveTab::Note;
+        let (raw, encoding) = match read_text_file(&vf.abs_path) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.status_msg =
+                    format!("Can't open '{}' for editing: {}", rel, describe_io_error(&e));
+                return;
             }
-            self.editor = Some(ed);
-            self.status_msg = format!(
+        };
+        let read_only = std::fs::metadata(&vf.abs_path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false);
+
+        self.active_file = Some(rel.clone());
+        let mut ed = TextEditor::new(rel.clone(), &raw, self.config.vim_mode);
+        // When editing from 1 Vault, keep Explorer on the left and open Editor in the right pane!
+        if self.tab == ActiveTab::Vault {
+            ed.split_preview = false;
+        } else {
+            self.tab = ActiveTab::Note;
+        }
+        self.editor = Some(ed);
+        self.status_msg = if read_only {
+            format!(
+                "⚠ '{}' is read-only — you can edit, but saving will fail until the file is made writable.",
+                rel
+            )
+        } else if encoding != TextEncoding::Utf8 {
+            format!(
+                "Editing {} (read as {}; it will be saved as UTF-8) — Ctrl+S save · Esc return to Explorer",
+                rel,
+                encoding.label()
+            )
+        } else {
+            format!(
                 "Editing {} — Ctrl+S save · Ctrl+T format tables · Ctrl+P split · Esc return to Explorer",
                 rel
-            );
-        }
+            )
+        };
     }
 
     pub fn start_editing_new_note(&mut self, rel: String) {
@@ -1623,8 +1653,14 @@ impl App {
         };
         let content = ed.text();
         let rel = ed.rel_path.clone();
-        ed.dirty = false;
-        self.vault.save_text_file(&rel, &content)?;
+        // Only mark the buffer clean once the write really succeeded, and always say why it failed.
+        if let Err(e) = self.vault.save_text_file(&rel, &content) {
+            self.status_msg = format!("✗ {}", e);
+            return Err(e);
+        }
+        if let Some(ed) = &mut self.editor {
+            ed.dirty = false;
+        }
         self.load_file(&rel, false);
         self.refresh_todos_state();
         self.refresh_bases_state();
@@ -2033,6 +2069,10 @@ impl App {
                 // If user clicks Explorer on the left while editing on the right, save & return cleanly!
                 if self.editor.is_some() {
                     self.close_editor();
+                    if self.editor.is_some() {
+                        // Save failed: stay in the editor so the unsaved changes aren't lost.
+                        return;
+                    }
                 }
                 let rows = self.vault.build_tree_rows(&self.tree_filter);
                 if let Some(row) = rows.get(idx) {
@@ -2662,9 +2702,8 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => {
-                    if let Err(e) = self.save_active_editor() {
-                        self.status_msg = format!("Save error: {}", e);
-                    }
+                    // save_active_editor reports success or the reason it failed in the status bar.
+                    let _ = self.save_active_editor();
                     return;
                 }
                 KeyCode::Char('t') => {
@@ -2903,9 +2942,15 @@ impl App {
         }
     }
 
+    /// Save (if needed) and close the editor. If the save fails the editor stays open so the
+    /// changes aren't lost; `:q!` discards them explicitly.
     fn close_editor(&mut self) {
-        if self.editor.as_ref().is_some_and(|e| e.dirty) {
-            let _ = self.save_active_editor();
+        if self.editor.as_ref().is_some_and(|e| e.dirty) && self.save_active_editor().is_err() {
+            self.status_msg = format!(
+                "{} Your changes are still open — fix the problem and press Ctrl+S, or type :q! to discard them.",
+                self.status_msg
+            );
+            return;
         }
         self.editor = None;
     }
@@ -5415,18 +5460,34 @@ views:
 
         match verb {
             "q" | "quit" => self.should_quit = true,
+            "q!" => {
+                // Close the editor without saving (or quit when no editor is open).
+                if let Some(ed) = self.editor.take() {
+                    self.status_msg = format!("Discarded unsaved changes to {}", ed.rel_path);
+                } else {
+                    self.should_quit = true;
+                }
+            }
             "w" | "write" => {
+                // Success or the failure reason is shown in the status bar.
                 let _ = self.save_active_editor();
             }
             "wq" | "x" => {
-                let _ = self.save_active_editor();
-                self.should_quit = true;
+                // Never quit when the save failed — the changes would be lost.
+                if self.save_active_editor().is_ok() {
+                    self.should_quit = true;
+                }
             }
             "e!" | "ext" => {
                 if let Some(rel) = self.active_file.clone() {
                     let row = self.editor.as_ref().map(|e| e.cursor_row + 1).unwrap_or(1);
                     if self.editor.is_some() {
-                        let _ = self.save_active_editor();
+                        // Don't hand off to $EDITOR if unsaved changes couldn't be written.
+                        if self.editor.as_ref().is_some_and(|e| e.dirty)
+                            && self.save_active_editor().is_err()
+                        {
+                            return;
+                        }
                         self.editor = None;
                     }
                     self.pending_external_editor = Some((self.vault.root.join(rel), row));
